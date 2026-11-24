@@ -9,7 +9,7 @@ BUILDDIR ?= build
 
 .PHONY: build install-base install-desktop install-server clean
 
-build: $(BUILDDIR)/wallpaper.png $(BUILDDIR)/grub-logo.png $(BUILDDIR)/winix-wallpaper.png $(BUILDDIR)/dockix-wallpaper.png
+build: $(BUILDDIR)/wallpaper.png $(BUILDDIR)/grub-logo.png $(BUILDDIR)/winix-wallpaper.png $(BUILDDIR)/dockix-wallpaper.png $(BUILDDIR)/christmas-wallpaper.png
 
 $(BUILDDIR)/wallpaper.png: assets/wallpaper.svg
 	@mkdir -p $(BUILDDIR)
@@ -20,6 +20,10 @@ $(BUILDDIR)/winix-wallpaper.png: assets/winix/wallpaper.svg
 	rsvg-convert -w 3840 -h 2160 $< -o $@
 
 $(BUILDDIR)/dockix-wallpaper.png: assets/dockix/wallpaper.svg
+	@mkdir -p $(BUILDDIR)
+	rsvg-convert -w 3840 -h 2160 $< -o $@
+
+$(BUILDDIR)/christmas-wallpaper.png: assets/christmas/wallpaper.svg
 	@mkdir -p $(BUILDDIR)
 	rsvg-convert -w 3840 -h 2160 $< -o $@
 
@@ -39,6 +43,7 @@ install-desktop: build
 	# a picture, does not carry one and its styler skips the section.
 	install -Dm644 $(BUILDDIR)/winix-wallpaper.png "$(DESTDIR)/usr/share/ionix/styler/themes/winix-experimental/wallpaper/winix-bloom.png"
 	install -Dm644 $(BUILDDIR)/dockix-wallpaper.png "$(DESTDIR)/usr/share/ionix/styler/themes/dockix/wallpaper/dockix-ridges.png"
+	install -Dm644 $(BUILDDIR)/christmas-wallpaper.png "$(DESTDIR)/usr/share/ionix/styler/themes/christmas/wallpaper/christmas-night.png"
 
 install-server:
 	./install-tree.sh server "$(DESTDIR)"

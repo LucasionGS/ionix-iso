@@ -1,0 +1,58 @@
+# Ionix theme for btop. ionixtheme links this file as
+# ~/.config/btop/themes/ionix-styler.theme and points btop.conf's color_theme
+# at it. An empty main_bg keeps the terminal's own background.
+
+theme[main_bg]=""
+theme[main_fg]="#e4eee8"
+theme[title]="#f7fbf8"
+theme[hi_fg]="#f2c46d"
+theme[selected_bg]="#264233"
+theme[selected_fg]="#f7fbf8"
+theme[inactive_fg]="#6e8b78"
+theme[graph_text]="#e4eee8"
+theme[meter_bg]="#1b3127"
+theme[proc_misc]="#e5484d"
+
+# Box outlines and dividers
+theme[cpu_box]="#c0392b"
+theme[mem_box]="#c0392b"
+theme[net_box]="#c0392b"
+theme[proc_box]="#c0392b"
+theme[div_line]="#355640"
+
+# Gradients: start, middle, end
+theme[temp_start]="#2ecc71"
+theme[temp_mid]="#f39c12"
+theme[temp_end]="#e74c3c"
+
+theme[cpu_start]="#8e1b24"
+theme[cpu_mid]="#e5484d"
+theme[cpu_end]="#f2c46d"
+
+theme[free_start]="#8e1b24"
+theme[free_mid]="#c0392b"
+theme[free_end]="#f2c46d"
+
+theme[cached_start]="#8e1b24"
+theme[cached_mid]="#48dbfb"
+theme[cached_end]="#f7fbf8"
+
+theme[available_start]="#8e1b24"
+theme[available_mid]="#2ecc71"
+theme[available_end]="#f7fbf8"
+
+theme[used_start]="#2ecc71"
+theme[used_mid]="#f39c12"
+theme[used_end]="#e74c3c"
+
+theme[download_start]="#8e1b24"
+theme[download_mid]="#c0392b"
+theme[download_end]="#f2c46d"
+
+theme[upload_start]="#8e1b24"
+theme[upload_mid]="#48dbfb"
+theme[upload_end]="#f7fbf8"
+
+theme[process_start]="#8e1b24"
+theme[process_mid]="#e5484d"
+theme[process_end]="#f2c46d"

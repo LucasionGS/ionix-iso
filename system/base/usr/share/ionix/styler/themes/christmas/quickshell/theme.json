@@ -1,0 +1,51 @@
+{
+  "_comment": [
+    "Christmas — the stock Ionix layout in pine, holly and gold, with snow falling.",
+    "",
+    "Only the palette and snow are set: the bar, modules and geometry stay Ionix's, so",
+    "switching to and from this theme changes the season, not the desktop. The colour",
+    "keys are exactly the ones config/Theme.qml reads; the glass fills, bar and panel",
+    "borders are derived from them there. accentBright is the load-bearing one: barBorder",
+    "and panelBorder are alpha() of it, so it is the holly red rather than the gold.",
+    "",
+    "snow.enabled is a default here, not a fact: the settings page's Snowfall switch",
+    "writes settings.json, which merges above this file and outlives a theme switch."
+  ],
+
+  "options": [
+    {
+      "key": "blizzard",
+      "title": "Blizzard",
+      "subtitle": "Thicker, faster snow",
+      "glyph": "󰜗",
+      "default": false,
+      "on": {
+        "snow": { "amount": 2.4, "speed": 1.6 }
+      }
+    }
+  ],
+
+  "snow": {
+    "enabled": true
+  },
+
+  "theme": {
+    "bgDeep": "#08130f",
+    "bgWindow": "#0f1f18",
+    "bgCard": "#1b3127",
+    "hover": "#264233",
+    "border": "#355640",
+    "muted": "#6e8b78",
+    "text": "#e4eee8",
+    "textBright": "#f7fbf8",
+    "accent": "#c0392b",
+    "accentBright": "#e5484d",
+    "accentLight": "#f2c46d",
+
+    "green": "#2ecc71",
+    "orange": "#f39c12",
+    "red": "#e74c3c",
+    "cyan": "#48dbfb",
+    "link": "#e0a83e"
+  }
+}

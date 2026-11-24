@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# ╔══════════════════════════════════════════════════════════════╗
+# ║  christmas — pine, holly and gold                             ║
+# ╚══════════════════════════════════════════════════════════════╝
+#
+# What this theme needs beyond install-default. Sourced after it, by ionixtheme, for
+# installing this theme and for uninstalling it again, so these only ever run
+# against this theme's own files.
+
+# ── Wallpaper ───────────────────────────────────────────────
+#
+# ionix-wallpaper replaces the whole cycling set, so a stock install of this section
+# would lose the wallpapers someone chose. They wait in a folder of their own and go
+# back when the season is over and the theme is switched away.
+IONIX_XMAS_WP_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ionix/.wallpapers_active"
+IONIX_XMAS_WP_KEEP="${XDG_CONFIG_HOME:-$HOME/.config}/ionix/.wallpapers_before_christmas"
+
+ionix_install_wallpaper() {
+  if [[ -d "$IONIX_XMAS_WP_DIR" && ! -e "$IONIX_XMAS_WP_KEEP" ]]; then
+    cp -a "$IONIX_XMAS_WP_DIR" "$IONIX_XMAS_WP_KEEP"
+  fi
+  "$IONIX_BIN/ionix-wallpaper" "$THEME_DIR"/wallpaper/*
+}
+
+ionix_uninstall_wallpaper() {
+  [[ -d "$IONIX_XMAS_WP_KEEP" ]] || return 0
+  rm -rf "$IONIX_XMAS_WP_DIR"
+  mv "$IONIX_XMAS_WP_KEEP" "$IONIX_XMAS_WP_DIR"
+  [[ -x "$IONIX_BIN/ionix-cycle-wallpaper" ]] && "$IONIX_BIN/ionix-cycle-wallpaper" || true
+}

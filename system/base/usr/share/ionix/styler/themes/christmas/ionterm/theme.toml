@@ -1,0 +1,36 @@
+# ionterm theme, generated from kitty/kitty.conf
+foreground = "#f7fbf8"
+background = "#08130f"
+background_opacity = 0.92
+cursor = "#c0392b"
+cursor_text = "#08130f"
+selection_foreground = "#08130f"
+selection_background = "#c0392b"
+url = "#e5484d"
+
+[tab_bar]
+background = "#08130f"
+active_foreground = "#08130f"
+active_background = "#c0392b"
+inactive_foreground = "#e4eee8"
+inactive_background = "#0f1f18"
+
+[palette]
+colors = [
+  "#0f1f18",
+  "#e74c3c",
+  "#2ecc71",
+  "#f39c12",
+  "#5b9bd5",
+  "#d6336c",
+  "#1abc9c",
+  "#e4eee8",
+  "#1b3127",
+  "#ff6b6b",
+  "#55efc4",
+  "#feca57",
+  "#8ec5f0",
+  "#f783ac",
+  "#48dbfb",
+  "#f7fbf8",
+]

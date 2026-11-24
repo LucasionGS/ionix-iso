@@ -869,6 +869,30 @@ More building blocks of the same kind, any theme can use them. `dockix` is the a
 - **`dockix` must never ship or mention** another vendor's logo, name, fonts, icons, wallpapers or cursors, including in comments and option text. The logo corner, the dock's all-apps item and the lock screen use the Ion logo. The wallpaper is `system/assets/dockix/make-wallpaper.py`'s, rendered by `system/Makefile` into ionix-desktop. Names stay generic: All Apps, Task View, Quick Settings, Dock. `spotlight` in its CSS is ioexplorer's own class name.
 - **Trash** is a dock item that calls `org.freedesktop.FileManager1.ShowFolders` on the freedesktop trash folder: `ioexplorer` ignores a path on its command line, and it has no trash view of its own.
 
+### Snowfall, and `christmas`
+
+`christmas` is the stock Ionix layout in pine, holly and gold: a recolour like `winix`, plus a wallpaper and
+snow. Its ten sections are `ionix-adaptive/adaptive/*` rendered with a fixed palette (headers rewritten
+afterwards), so they stay structurally identical to every other theme; `hyprland/theme.lua` then gets a
+three-colour border by hand. Like every theme it also ships the empty `hyprland/theme.conf`, which
+`ionixtheme` links regardless. Its wallpaper is `system/assets/christmas/make-wallpaper.py`'s (seeded, so
+re-running it reproduces the SVG), rendered by `system/Makefile` into ionix-desktop; the tree's star is the
+Ion logo. Its `install` keeps the cycling wallpapers aside the way `dockix` does. It is not on the
+installer's Personalize page, being seasonal.
+
+- **Snowfall** is a generic shell block, not part of the theme: `components/Snowfall.qml` (QtQuick.Particles,
+  three depths), shown by `osd/SnowWindow.qml` on the bottom layer and by `LockView` behind the card. The
+  `snow` config section (`enabled`, `desktop`, `lock`, `amount`, `speed`) has a *Snow* group on the settings
+  page, and `Theme.snow` tints it. `christmas` only sets `snow.enabled` as its default and offers a *Blizzard*
+  option. About 5% of a core per 1080p screen; paused behind a fullscreen window.
+- The layer namespace is `snowfall`, not `ionix-*`: the blur rule would re-blur under every moving flake.
+- Inside a particle element, `system: system` binds its own `system` property to itself and nothing draws.
+  The system's id is `particles`.
+- The flakes are PNGs, rendered from `assets/snow/*.svg` in the submodule: loading an SVG into an
+  `ImageParticle` logs `qt.svg.draw: The requested buffer size is too big` on every load.
+- In the rig (cage → nested Hyprland 0.57.2, on the Intel GPU), `WAYLAND-1` *did* become a monitor and
+  was the one to screenshot; Hyprland 0.57 also opens its "updated" window there on first start.
+
 **Testing without touching the running session.** `HOME`, every `XDG_*_HOME`, a short `XDG_RUNTIME_DIR`
 (the 108-byte socket path limit rules out deep paths) and a private `dbus-run-session`, with cage on
 `WLR_BACKENDS=headless` hosting a nested Hyprland, then `hyprctl output create headless` for a virtual

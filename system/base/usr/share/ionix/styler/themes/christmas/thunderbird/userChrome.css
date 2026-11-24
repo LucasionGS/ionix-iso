@@ -1,0 +1,262 @@
+/* ============================================================
+   Thunderbird — Christmas — pine, holly and gold
+
+   Rendered from ionix-adaptive's templates with the Christmas palette,
+   so it stays structurally identical to every other theme's copy. The
+   five theme files are edited together.
+
+   Roles, as everywhere else in the styler:
+     bgDeep       message list, reading pane, deepest layer
+     bgWindow     toolbars, folder pane, menus
+     bgCard       buttons, fields, cards, count badges
+     hover        hover fills
+     border       dividers, field borders
+     muted        tertiary text, passive icons
+     text         default UI text
+     textBright   headings, unread
+     accent       selection, primary buttons, spaces-bar active
+     accentBright focus ring, tab line, "new" markers
+     accentLight  links, attention icons
+     accentDeep   pressed primary buttons
+
+   Text on the accent (selection, primary buttons, badges) is textBright or
+   bgDeep, whichever reads better on that theme's accent: light accents such
+   as gold or aqua need dark text.
+
+   Links use accentLight, not the palette's link role: link and accentDeep
+   sit near 3:1 against bgDeep, too faint for running text.
+
+   ionixtheme links this as <profile>/chrome/ionix-theme.css and adds one
+   @import line to the user's own userChrome.css, for every profile in
+   profiles.ini. It also sets toolkit.legacyUserProfileCustomizations.stylesheets
+   in user.js, without which Thunderbird ignores userChrome.css. Thunderbird
+   reads it only at startup, so a theme change lands on the next
+   launch.
+
+   userChrome.css is enough for the whole window: about:3pane (folder pane,
+   message list) and about:message (reading pane header) are chrome-privileged
+   documents and take it too — verified on 155. userContent.css does NOT
+   reach them, and would reach every email body instead.
+
+   Why it is shaped like this, all read out of Thunderbird 155's omni.ja:
+   - Nearly every surface is built from a handful of semantic variables
+     (the --layout- ladder, --selected-item-color and the --color-surface-,
+     --color-text- and --color-primary- tokens)
+     declared on `:host, :root`. Overriding those, rather than styling
+     elements, is what survives Thunderbird's frequent chrome refactors.
+   - This is a USER sheet, so each declaration needs !important to beat
+     Thunderbird's own AUTHOR sheets.
+   - The same variables are re-declared on menupopup/panel and in a few
+     per-pane blocks, which would shadow what :root inherits — those selectors
+     are repeated below rather than trusting inheritance.
+   - color-scheme is pinned to dark so every light-dark() left unoverridden
+     resolves to its dark arm whatever the GTK theme says.
+
+   Message bodies are content, not chrome, and are left exactly as the sender
+   wrote them: most HTML mail assumes a white page.
+   ============================================================ */
+
+:root,
+:host {
+  color-scheme: dark !important;
+
+  /* ── Layout ladder (layout.css) ─────────────────────────── */
+  --layout-background-0: #08130f !important;
+  --layout-background-1: #0f1f18 !important;
+  --layout-background-2: #0f1f18 !important;
+  --layout-background-3: #1b3127 !important;
+  --layout-background-4: #264233 !important;
+
+  --layout-color-0: #f7fbf8 !important;
+  --layout-color-1: #e4eee8 !important;
+  --layout-color-2: #e4eee8 !important;
+  --layout-color-3: #6e8b78 !important;
+
+  --layout-border-0: #355640 !important;
+  --layout-border-1: #355640 !important;
+  --layout-border-2: #355640 !important;
+
+  /* ── Design tokens (colors.css) ─────────────────────────── */
+  --color-surface-base: #08130f !important;
+  --color-surface-lower: #08130f !important;
+  --color-surface-subtle: #0f1f18 !important;
+  --color-surface-raised: #1b3127 !important;
+  --color-surface-deep: #264233 !important;
+  --color-surface-border: #355640 !important;
+  --color-surface-border-intense: #6e8b78 !important;
+
+  --color-primary-soft: color-mix(in srgb, #c0392b 18%, #0f1f18) !important;
+  --color-primary-default: #c0392b !important;
+  --color-primary-hover: color-mix(in srgb, #c0392b 82%, #f7fbf8) !important;
+  --color-primary-pressed: #8e1b24 !important;
+
+  --color-text-base: #e4eee8 !important;
+  --color-text-secondary: #e4eee8 !important;
+  --color-text-muted: #6e8b78 !important;
+  --color-text-brand: #f2c46d !important;
+  --color-text-highlight: #e5484d !important;
+  --color-text-warning: #f39c12 !important;
+  --color-text-critical: #e74c3c !important;
+  --color-text-success: #2ecc71 !important;
+
+  /* ── Accent (variables.css) ─────────────────────────────── */
+  /* Also beats Settings -> Appearance -> accent colour, which is the point:
+     the theme owns the accent the way it does everywhere else. */
+  --selected-item-color: #c0392b !important;
+  --selected-item-text-color: #f7fbf8 !important;
+  accent-color: #c0392b !important;
+
+  --focus-outline-color: #e5484d !important;
+  --toolbar-field-focus-border-color: #e5484d !important;
+  --tabline-color: #e5484d !important;
+
+  --link-color: #f2c46d !important;
+  --link-color-hover: #f7fbf8 !important;
+  --link-color-active: #f7fbf8 !important;
+  --link-color-visited: #f2c46d !important;
+  --button-link-text-color: #f2c46d !important;
+  --button-link-active-text-color: #f7fbf8 !important;
+  --new-folder-color: #e5484d !important;
+
+  /* ── Frame: title bar, tab strip, toolbars ──────────────── */
+  --lwt-accent-color: #08130f !important;
+  --lwt-accent-color-inactive: #08130f !important;
+  --lwt-text-color: #e4eee8 !important;
+  --toolbox-background-color: #08130f !important;
+  --toolbox-background-color-inactive: #08130f !important;
+  --toolbox-text-color: #e4eee8 !important;
+  --toolbox-text-color-inactive: #6e8b78 !important;
+  --tabs-toolbar-background-color: #08130f !important;
+  --chrome-content-separator-color: #355640 !important;
+  --toolbar-background-color: #0f1f18 !important;
+  --toolbar-text-color: #e4eee8 !important;
+
+  --toolbar-field-background-color: #1b3127 !important;
+  --toolbar-field-color: #f7fbf8 !important;
+  --toolbar-field-border-color: #355640 !important;
+  --search-bar-background: #1b3127 !important;
+  --search-bar-focus-background: #1b3127 !important;
+  --search-bar-border-color: #355640 !important;
+  --search-bar-color: #f7fbf8 !important;
+
+  --toolbarbutton-icon-fill-attention: #f2c46d !important;
+
+  /* ── Buttons ────────────────────────────────────────────── */
+  --button-background-color: #1b3127 !important;
+  --button-hover-background-color: #264233 !important;
+  --button-active-background-color: #355640 !important;
+  --button-border-color: #355640 !important;
+  --button-text-color: #e4eee8 !important;
+  --button-border-radius: 8px !important;
+
+  --button-primary-background-color: #c0392b !important;
+  /* Toward textBright rather than to accentBright: under ionix-pro that is
+     cyan, and textBright on cyan is unreadable. */
+  --button-primary-hover-background-color: color-mix(in srgb, #c0392b 82%, #f7fbf8) !important;
+  --button-primary-active-background-color: #8e1b24 !important;
+  --button-primary-border-color: #8e1b24 !important;
+  --button-primary-text-color: #f7fbf8 !important;
+
+  --button-destructive-background-color: #e74c3c !important;
+  --button-destructive-hover-background-color: color-mix(in srgb, #e74c3c 85%, white) !important;
+  --button-destructive-active-background-color: color-mix(in srgb, #e74c3c 80%, black) !important;
+  --button-destructive-border-color: #e74c3c !important;
+
+  /* ── Sidebars and the spaces bar ────────────────────────── */
+  --sidebar-background-color: #0f1f18 !important;
+  --sidebar-text-color: #e4eee8 !important;
+  --sidebar-border-color: #355640 !important;
+
+  --spaces-bg-color: #08130f !important;
+  --spaces-button-active-bg-color: #c0392b !important;
+  --spaces-button-active-text-color: #f7fbf8 !important;
+  --spaces-button-badge-bg-color: #e74c3c !important;
+
+  /* ── Folder pane (about3Pane.css) ───────────────────────── */
+  --treeitem-background-active: #c0392b !important;
+  --treeitem-text-active: #f7fbf8 !important;
+  --folderpane-unread-count-background: #c0392b !important;
+  --folderpane-unread-count-text: #f7fbf8 !important;
+  --folderpane-total-count-background: #1b3127 !important;
+  --folderpane-total-count-text: #e4eee8 !important;
+  --folderpane-unread-new-count-background: #e5484d !important;
+
+  /* ── Message list, table and cards (tree-listbox.css) ───── */
+  --tree-view-bg: #08130f !important;
+  --tree-view-color: #e4eee8 !important;
+  --tree-view-header-hover-bg: #264233 !important;
+  --tree-view-header-hover-active-bg: #355640 !important;
+  --tree-pane-background: #08130f !important;
+  --tree-card-background: #0f1f18 !important;
+  --tree-card-border: #355640 !important;
+  --tree-card-border-hover: color-mix(in srgb, #c0392b 70%, transparent) !important;
+  --tree-card-border-focus: #e5484d !important;
+  --tree-card-background-current: #1b3127 !important;
+  /* Tints, not the solid accent: Thunderbird never recolours a card's text
+     when it is selected, so the fill has to stay dark enough for the normal
+     text colour — 45% holds >=5.7:1 on every theme, gold and aqua included. */
+  --tree-card-background-selected: color-mix(in srgb, #c0392b 25%, #0f1f18) !important;
+  --tree-card-background-selected-current: color-mix(in srgb, #c0392b 45%, #0f1f18) !important;
+  --tree-card-border-selected: color-mix(in srgb, #c0392b 45%, transparent) !important;
+  --tree-card-background-current-unfocused: #1b3127 !important;
+  --tree-card-background-selected-unfocused: #264233 !important;
+  --tree-card-background-selected-current-unfocused: #264233 !important;
+  --tree-card-background-selected-current-unfocused-hover: #355640 !important;
+  --tree-card-border-selected-unfocused: #355640 !important;
+
+  --listbox-hover: color-mix(in srgb, #c0392b 14%, transparent) !important;
+  --listbox-selected-bg: #264233 !important;
+  --listbox-selected-color: #f7fbf8 !important;
+  --listbox-focused-selected-bg: #c0392b !important;
+
+  --unread-color: #f7fbf8 !important;
+  --new-color: #e5484d !important;
+  --new-subject-color: #e5484d !important;
+  --thread-line-color: #355640 !important;
+
+  /* ── Message header (messageHeader.css) ─────────────────── */
+  --recipient-avatar-color: #e4eee8 !important;
+  --recipient-avatar-background-color: #1b3127 !important;
+}
+
+/* variables.css declares the panel colours on the popups themselves, so they
+   would win over anything :root hands down by inheritance. */
+menupopup,
+panel {
+  --panel-background-color: #0f1f18 !important;
+  --panel-text-color: #e4eee8 !important;
+  --panel-border-color: #355640 !important;
+  --panel-border-radius: 8px !important;
+  --panel-background-color-dimmed: color-mix(in srgb, #c0392b 14%, transparent) !important;
+  --panel-background-color-dimmed-further: color-mix(in srgb, #c0392b 22%, transparent) !important;
+  --panel-background-color-dimmed-even-further: color-mix(in srgb, #c0392b 30%, transparent) !important;
+}
+
+/* Thunderbird paints the toolbox with -moz-headerbar — the GTK title bar
+   colour — unless a WebExtension theme is active, which bypasses every
+   variable above. */
+#navigation-toolbox,
+#compose-toolbox,
+#navigation-toolbox:-moz-window-inactive,
+#compose-toolbox:-moz-window-inactive {
+  background-color: #08130f !important;
+  background-image: none !important;
+  color: #e4eee8 !important;
+}
+
+#tabs-toolbar {
+  background-image: none !important;
+  background-color: #08130f !important;
+}
+
+/* The unified toolbar sits on the same deep layer as the tab strip. */
+unified-toolbar,
+#unifiedToolbarContainer {
+  background-color: #08130f !important;
+}
+
+/* Selection inside text fields (search, quick filter, compose headers). */
+::selection {
+  background-color: color-mix(in srgb, #c0392b 45%, transparent) !important;
+  color: #f7fbf8 !important;
+}
