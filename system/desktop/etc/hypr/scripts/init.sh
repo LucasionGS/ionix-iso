@@ -4,7 +4,23 @@
 # The session is reached by tty autologin, so this lock is the password prompt;
 # ionix-post-install drops skip-session-lock when "Log in automatically" was
 # ticked in the installer.
-[[ ! -d /run/archiso && ! -e /etc/ionix/skip-session-lock ]] && IONIX_LOCK_SILENT=1 ionix-lock &
+#
+# Until this lock exits, ionix-session-gate holds back the session's services
+# (wayland-session-waitenv.service.d/ionix-session-lock.conf), so no app asks the
+# keyring for a secret before the lock's password has unlocked it. The flock is
+# taken on a temporary name and the file renamed after, so the gate never sees
+# the file unlocked before the lock has started.
+if [[ ! -d /run/archiso && ! -e /etc/ionix/skip-session-lock ]]; then
+  (
+    gate="$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/ionix-session-lock"
+    exec 9>"$gate.tmp" && flock 9 && mv -f "$gate.tmp" "$gate"
+    # Only this subshell holds the flock, so nothing the lock leaves running
+    # keeps the session waiting; the trailing `true` stops bash from exec'ing
+    # the lock in its place, which would release it at once.
+    IONIX_LOCK_SILENT=1 ionix-lock 9>&-
+    true
+  ) &
+fi
 # Set the wallpaper on first login. hyprland.lua starts awww-daemon alongside
 # this script, so wait until it answers rather than for a fixed time: under
 # software rendering (a VM, no GPU driver yet) it takes longer than a second,

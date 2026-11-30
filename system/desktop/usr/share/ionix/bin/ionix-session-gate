@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Ionix — Session gate
+#
+# Holds back the graphical session's services until the session-start lock has
+# been passed, in the `locked` login mode (tty autologin, then ionix-lock as the
+# password prompt). Run as ExecStartPost of uwsm's wayland-session-waitenv.service
+# (drop-in ionix-session-lock.conf), which graphical-session.target is ordered
+# after, so nothing wanted by that target or by XDG autostart starts before this
+# exits.
+#
+# Why: the lock's password stack unlocks the login keyring (pam_gnome_keyring).
+# An app that asks for a secret before that, Electron and Chromium ones do so at
+# startup, makes gnome-keyring open its own unlock dialog. That dialog does not
+# go away when the keyring is unlocked some other way, and cancelling it tells
+# the app the secret is gone, so the only fix is not letting the app ask early.
+#
+# Protocol: init.sh starts the lock holding a flock on
+# $XDG_RUNTIME_DIR/hypr/<instance>/ionix-session-lock, created already locked.
+# This waits for that file to appear, then for the lock on it to be released,
+# which happens whenever the lock process ends, however it ends.
+#
+# It never fails: any exit status other than 0 would make uwsm tear the session
+# down. Anything unexpected releases the session, which is the old behaviour.
+
+set -uo pipefail
+
+# How long init.sh gets to start the lock before the session goes ahead anyway.
+GRACE_SECONDS=${IONIX_SESSION_GATE_GRACE:-30}
+
+log() { echo "ionix-session-gate: $*"; }
+
+# The same test init.sh makes before locking.
+if [[ -d /run/archiso || -e /etc/ionix/skip-session-lock ]]; then
+  exit 0
+fi
+
+runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+instance=${HYPRLAND_INSTANCE_SIGNATURE:-}
+if [[ -z $instance ]]; then
+  # Example: HYPRLAND_INSTANCE_SIGNATURE=b6a96d1f..._1764493961_2049387346
+  instance=$(systemctl --user show-environment 2>/dev/null | sed -n 's/^HYPRLAND_INSTANCE_SIGNATURE=//p')
+fi
+if [[ -z $instance ]]; then
+  log "no Hyprland instance in the environment, not waiting"
+  exit 0
+fi
+
+dir="$runtime/hypr/$instance"
+gate="$dir/ionix-session-lock"
+
+waited=0
+while [[ ! -e $gate ]]; do
+  if (( waited >= GRACE_SECONDS * 4 )); then
+    log "no session lock started within ${GRACE_SECONDS}s, not waiting"
+    exit 0
+  fi
+  sleep 0.25
+  (( waited++ ))
+done
+
+log "waiting for the session lock to be passed"
+exec 9<"$gate" || exit 0
+flock 9
+log "session lock passed, starting the session"
+exit 0

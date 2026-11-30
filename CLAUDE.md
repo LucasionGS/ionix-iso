@@ -686,6 +686,15 @@ QEMU no longer takes `serial=` on `-drive`; a by-id name needs `-device virtio-b
   module reaches the session's daemon via `$XDG_RUNTIME_DIR/keyring/control`, so a password typed
   at any lock (the `locked` mode's session-start one included) unlocks it. All of these unlock the
   keyring named **`login`** only; a default keyring under any other name keeps prompting.
+  In the `locked` mode the session exists before the password does, so `ionix-session-gate`
+  (an `ExecStartPost` of uwsm's `wayland-session-waitenv.service`, which `graphical-session.target`
+  is ordered after) holds back every session service and autostart app until the session-start
+  lock exits: `init.sh` holds a flock on `$XDG_RUNTIME_DIR/hypr/<instance>/ionix-session-lock`
+  for as long as the lock runs. Without it, an Electron app asking for a secret at startup
+  made gnome-keyring open its own unlock dialog, which **stays open after PAM unlocks the
+  keyring**. Cancelling it is no fix either: the app is told the secret is gone, and Chromium then
+  makes a new key. The gate never fails (a failed waitenv tears the session down) and goes ahead
+  after 30 s if no lock was started. The bar therefore appears just after the unlock, not behind it.
 - **Terminal:** ionterm (primary, AUR `ionterm-git`; window class `ionterm`, themed by the styler's
   `ionterm/theme.toml` section, which it hot-reloads), kitty, foot, tabby
 - **Shell:** fish + oh-my-posh
