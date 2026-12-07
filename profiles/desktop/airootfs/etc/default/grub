@@ -4,9 +4,13 @@ GRUB_DISTRIBUTOR="Ionix"
 GRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3"
 GRUB_CMDLINE_LINUX=""
 
-# Disable os-prober: it requires an X display and is not needed for single-boot installs.
-# Enable it manually after install if you need dual-boot detection.
+# os-prober stays off: Windows gets its own entry from /etc/grub.d/35_ionix-windows,
+# which restarts into Windows Boot Manager instead of chainloading it (BitLocker).
 GRUB_DISABLE_OS_PROBER=true
+# GRUB 2.16 lists every firmware boot entry (network, USB, firmware apps) as
+# "(EFI BootNext)"; Ionix adds a single "Windows" entry instead
+# (/etc/grub.d/35_ionix-windows).
+GRUB_DISABLE_BOOTNEXT=true
 
 GRUB_PRELOAD_MODULES="part_gpt part_msdos"
 GRUB_THEME="/boot/grub/themes/ionix/theme.txt"

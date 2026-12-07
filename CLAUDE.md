@@ -170,7 +170,70 @@ theme from `/usr/share/ionix/grub-theme` to `/boot/grub/themes/ionix`: mkarchiso
 everything under the image's `/boot` (`_cleanup_pacstrap_dir`), so a theme kept in
 `airootfs/boot/` never reached an installed system and GRUB quietly fell back to its plain menu.
 
-**Installer flow:** Calamares runs its module sequence, ending with `ionix-post-install` (via shellprocess), whose `10-desktop` hook configures the installed desktop: login mode, keyring PAM, theme/bar, `[multilib]`, services, NVIDIA and fingerprint-reader detection. Then shellprocess installs GRUB and `ionix-extras` installs whatever the Software page selected.
+**Installer flow:** Calamares runs its module sequence, ending with `ionix-post-install` (via shellprocess), whose `10-desktop` hook configures the installed desktop: login mode, keyring PAM, theme/bar, `[multilib]`, services, NVIDIA and fingerprint-reader detection. Then shellprocess runs `ionix-secureboot prepare` and `ionix-grub-install` (see "Secure Boot" below) and `ionix-extras` installs whatever the Software page selected.
+
+**Secure Boot is shim → GRUB → kernel, signed with a key made per machine.** `ionix-secureboot prepare`
+(both installers, in the target chroot) runs `sbctl create-keys`; the ISO has no keys, or every
+install would trust the same one. `ionix-grub-install` (both installers, and the pacman hook on a
+GRUB/shim upgrade) lays out `EFI/Ionix/{shimx64,mmx64,grubx64}.efi`, one NVRAM entry "Ionix" → shim,
+the same chain in `EFI/BOOT` only when that path is free or provably ours, `grub-mkconfig`, and
+signs GRUB and `/boot/vmlinuz-*` with the db key. Turning SB on is `sudo ionix-secureboot enroll`:
+**keys** (default; Setup Mode, `sbctl enroll-keys --microsoft`, our PK/KEK/db next to Microsoft's
+2011+2023 KEK and db) or **`--mok`** (firmware untouched, `mokutil --import` of the db cert,
+confirmed in MokManager). `/etc/ionix/secureboot` records the mode and ESP. Mode, BitLocker volumes,
+db, dbx and signatures: `ionix-secureboot status`. Proven in QEMU (OVMF secboot + Microsoft keys
+from `virt-fw-vars`), each finding below the hard way:
+
+- **shim is always in front, also in own-keys mode.** GRUB 2.16 under SB verifies kernels and fonts
+  through shim_lock; built with `--disable-shim-lock` (the Arch wiki's sbctl recipe) it refuses every
+  kernel: "verification requested but nobody cares: /boot/vmlinuz-linux". shim checks the firmware's
+  db as well as MokList, so keys mode needs no MOK. With SB off shim simply starts GRUB.
+- **Every module grub.cfg insmods is built into grubx64.efi** (`GRUB_MODULES`): under lockdown GRUB
+  loads nothing from `/boot/grub`. After `grub-mkconfig`, `check_insmods` warns about any name that
+  this platform has but the image lacks (closed over `moddep.lst`). Fonts from disk are refused
+  ("prohibited by secure boot policy" on `loadfont unicode`); the Ionix theme still renders.
+  `grub-mkconfig` sets `gfxmode` only inside `if loadfont`, so under SB GRUB stays in the firmware's
+  mode, 800x600 on the test VMs. The theme's `boot_menu` box must hold the dual-boot menu there:
+  at 38% only 3 rows fitted and "Windows" was scrolled out of sight (now 48%, 5 rows).
+- **GRUB's SBAT `grub` generation is the build-time level**, read from grub-mkimage's warning, not
+  Arch's `sbat.csv` (`grub,4` for 2.16, built at 6). shim 16.1's "latest" policy revokes `grub,5`
+  and below; a GRUB labelled `grub,4` got "Verification failed: (0x1A) Security Violation" in the
+  test, ours boots. A `grub.ionix,1` vendor line is added.
+- `sbctl enroll-keys` needs `chattr -i` on the efivarfs key variables first; it leaves dbx alone.
+  A firmware "delete all keys" empties dbx and nothing restores it, so docs ask for PK-only
+  Setup Mode and `status` warns about an empty dbx.
+- **sbctl's own `zz-sbctl.hook` re-signs everything in its list.** A path that once held GRUB and
+  now holds shim (`EFI/BOOT/BOOTX64.EFI`) had our signature appended to shim, which then no longer
+  matched the recorded hash. `sign` therefore removes from sbctl's list every ESP file that is not
+  one of its targets; shim and MokManager keep only Microsoft's signatures.
+- **"Ours" for `EFI/BOOT/BOOTX64.EFI`**: missing, the hash recorded in
+  `/var/lib/ionix/secureboot/fallback.sha256`, identical to our loader or to shim, or signed by
+  this machine's key. Anything else (Windows' copy of its boot manager) is left alone.
+  "Signed by this machine's key" cannot be `sbverify --cert db.pem` alone: that passes **any**
+  Microsoft-signed file, whatever certificate it is given, and the first install beside Windows
+  replaced Windows' `EFI/BOOT` copy with shim that way. Our cert's subject must also be among the
+  signers in `sbverify --list` (for sbctl's self-signed keys sbverify does tell keys apart).
+- **Windows is never chainloaded.** That would add GRUB's signer to PCR7 and BitLocker would ask
+  for its recovery key. `/etc/grub.d/35_ionix-windows` writes one "Windows" entry running GRUB 2.16's
+  own `bootnext NNNN` (module `efibootnext`, built in) + `reboot`, so Windows starts from the
+  firmware as if picked in its boot menu. Upstream's `31_efi_bootnext` lists *every* firmware entry
+  as "(EFI BootNext)" unless os-prober filters them, so `/etc/default/grub` sets
+  `GRUB_DISABLE_BOOTNEXT=true`, and 35 only writes its entry when that is set. The Boot#### number is
+  fixed at `grub-mkconfig`; `status` flags a stale one. `ionix-secureboot reboot-windows` does the same
+  from Linux with `efibootmgr --bootnext`.
+- **Never leave a machine without a way in.** The ESP must be a mounted vfat (`findmnt --mountpoint`),
+  not a directory an unmounted ESP left on `/`. The NVRAM entry is created *before* the old one is
+  deleted, only entries on this ESP's PARTUUID are touched (another Ionix on another disk keeps its
+  own), and the new entry takes the old one's place in BootOrder. `prune_sbctl_db` only drops paths
+  under `EFI/Ionix`, an `EFI/BOOT` we own, and vanished kernels: users track other loaders with sbctl.
+  Every nested call gets `--esp`. The MOK password goes to mokutil on stdin (`--password-stdin`),
+  never on argv. `sbctl create-keys`/`sign` work without efivars, so BIOS server installs are fine.
+- Under `set -o pipefail`, `cmd | grep -q` fails when grep exits first and SIGPIPEs `cmd` (mokutil's
+  MokList check read "no" though the key was enrolled). Capture output first; use `sed -n 1p`, not `head`.
+- To test without an ISO build: boot the server ISO with an `IONIXCFG` FAT disk holding
+  `ionix-install.conf` with `SSH_KEY=`, pacstrap a target, run the two installer commands in
+  `arch-chroot`, then flip `SecureBootEnable`/delete `PK` in the vars file offline with
+  `virt-fw-vars --inplace` (the firmware-menu steps). MokManager is driven with QMP keys.
 
 **The installer's look lives in `etc/calamares/branding/ionix/`.** `stylesheet.qss` styles every
 page Calamares draws in C++; the sidebar and the button bar are QML (`calamares-sidebar.qml`,
@@ -711,6 +774,8 @@ QEMU no longer takes `serial=` on `-drive`; a by-id name needs `-device virtio-b
   the session-start lock in `init.sh` all go through it
 - `grub-install` — PATH-priority wrapper adding `--no-nvram`, so a plain `grub-install` call
   from inside the Calamares chroot does not fail trying to write EFI NVRAM
+- `ionix-grub-install`, `ionix-secureboot` — (base) the Secure Boot-ready GRUB layout and turning
+  Secure Boot on (see "Secure Boot" above)
 - `ionix-arrange-workspace` — workspace helper
 - `ionix-project` — save/load labeled project workspaces (see "Project workspaces" above)
 - `ionix-sounds` — plays `~/.config/hypr/sounds/` on desktop events (see "Event sounds" above)

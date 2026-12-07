@@ -1,0 +1,51 @@
+#!/bin/sh
+# "Windows" in the GRUB menu, for a machine that dual boots.
+#
+# The entry does not chainload bootmgfw.efi. That would put GRUB, and the key
+# that signed it, into the boot BitLocker measures (PCR7), so Windows would ask
+# for its recovery key. It sets the firmware's BootNext to the Windows Boot
+# Manager entry and restarts instead (GRUB's own `bootnext`, from efibootnext,
+# which ionix-grub-install builds in), so Windows starts exactly as it would
+# from the firmware's boot menu.
+#
+# GRUB's 31_efi_bootnext does the same for every firmware entry: network boot,
+# USB sticks, the firmware's own apps. Ionix sets GRUB_DISABLE_BOOTNEXT=true to
+# keep the menu to one Windows entry; with that left unset this script stays
+# out of the way rather than list Windows twice.
+#
+# The entry number is read here, at grub-mkconfig time. If Windows' entry is
+# ever recreated under another number, the entry says so and
+# `sudo grub-mkconfig -o /boot/grub/grub.cfg` (or ionix-grub-install) fixes it.
+set -e
+
+. /usr/share/grub/grub-mkconfig_lib
+
+[ "${GRUB_DISABLE_BOOTNEXT}" = "true" ] || exit 0
+[ -d /sys/firmware/efi ] || exit 0
+command -v efibootmgr >/dev/null 2>&1 || exit 0
+
+# Boot0000* Windows Boot Manager	HD(1,GPT,...)/\EFI\Microsoft\Boot\bootmgfw.efi
+listing="$(efibootmgr 2>/dev/null)" || exit 0
+num="$(printf '%s\n' "$listing" | grep -iE '^Boot[0-9A-F]{4}.*\\EFI\\Microsoft\\Boot\\bootmgfw\.efi' \
+  | head -n1 | sed -E 's/^Boot([0-9A-Fa-f]{4}).*/\1/')"
+if [ -z "$num" ]; then
+  num="$(printf '%s\n' "$listing" | grep -E '^Boot[0-9A-Fa-f]{4}\*? Windows Boot Manager' \
+    | head -n1 | sed -E 's/^Boot([0-9A-Fa-f]{4}).*/\1/')"
+fi
+[ -n "$num" ] || exit 0
+
+gettext_printf "Adding boot menu entry for Windows Boot Manager (Boot%s)\n" "$num" >&2
+cat <<ENTRY
+if [ "\$grub_platform" = "efi" ]; then
+  menuentry 'Windows' --class windows --class os \$menuentry_id_option 'ionix-windows' {
+    if bootnext $num; then
+      echo 'Restarting into Windows...'
+      reboot
+    fi
+    echo 'The firmware has no boot entry $num for Windows any more.'
+    echo 'Start Windows from the firmware boot menu, then in Ionix run:'
+    echo '  sudo grub-mkconfig -o /boot/grub/grub.cfg'
+    sleep --interruptible 15
+  }
+fi
+ENTRY

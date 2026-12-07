@@ -334,8 +334,9 @@ Ionix ships SteamOS-inspired kernel settings out of the box
    [BUILDING.md](BUILDING.md) - or take the artifact from a CI run.
 2. **Write it to a USB stick** with `./flash-usb.sh`. It picks the newest ISO in `out/`, refuses
    to offer your system disk, and makes you type the target device path back before it writes.
-3. **Boot it.** The live session logs in by itself and the installer opens about two seconds
-   later. If you close it, run `ionix-install` or use the desktop entry.
+3. **Boot it** with Secure Boot turned off in the firmware settings (the ISO is not signed; see
+   [Secure Boot](#secure-boot) for turning it back on afterwards). The live session logs in by
+   itself and the installer opens about two seconds later. If you close it, run `ionix-install` or use the desktop entry.
 4. **Work through Calamares** - language, timezone, keyboard, partitioning, and your user account.
 
 ![The Calamares installer on its partitioning page, with the purple Ionix sidebar branding and options to erase the disk or partition manually](docs/screenshots/installer.webp)
@@ -354,8 +355,47 @@ It also handles graphics: with an NVIDIA card it enables DRM modesetting
 (`nvidia_drm modeset=1 fbdev=1`) and puts the NVIDIA modules in the initramfs for early loading.
 With no NVIDIA card it removes the NVIDIA packages entirely to save the disk space.
 
-For Secure Boot, `shim-signed`, `sbctl` and `mokutil` are installed so you can enrol your own
-keys after installation.
+The installer also makes this machine's own Secure Boot signing keys and signs GRUB and the
+kernel with them, so turning Secure Boot on later takes one command (next section).
+
+### Secure Boot
+
+Ionix boots with Secure Boot on, next to Windows 11 if you dual boot. Install with Secure Boot
+off (the ISO itself is not signed), then pick one of two ways to make the firmware trust this
+machine's key:
+
+**Own keys (recommended).** Your key goes into the firmware next to Microsoft's, so Windows,
+graphics card firmware and Windows Update keep working as before.
+
+1. In the firmware settings, find Secure Boot and choose the option that resets it to *Setup
+   Mode* (often "Reset to Setup Mode", "Clear Secure Boot keys" or "Delete PK"). Prefer an
+   option that removes only the Platform Key: one that deletes *all* keys also empties `dbx`,
+   the list of revoked boot loaders. Leave Secure Boot off and boot Ionix.
+2. `sudo ionix-secureboot enroll`
+3. Turn Secure Boot on in the firmware settings and boot. `sudo ionix-secureboot status` confirms.
+
+**Through MokManager.** Use this when the firmware cannot be put in Setup Mode. It needs the
+firmware to trust Microsoft's third-party UEFI CA: some laptops sold as Secured-core PCs ship with
+"Allow Microsoft 3rd Party UEFI CA" off.
+
+1. `sudo ionix-secureboot enroll --mok` and choose a one-time password.
+2. Turn Secure Boot on and reboot. On the blue MokManager screen press a key, then choose
+   *Enroll MOK* → *Continue* → *Yes*, type the password and choose *Reboot*.
+
+**If Windows uses BitLocker** (most Windows 11 PCs do), enrolling own keys changes what BitLocker
+measures, and Windows asks for its recovery key once. To avoid that, suspend BitLocker in Windows
+first: in an administrator terminal, `manage-bde -protectors -disable C: -RebootCount 2`. Then
+enroll from Ionix. The MokManager route leaves Windows' measurements alone.
+
+**Choosing Windows.** When the firmware has a Windows Boot Manager entry, the GRUB menu gets a
+*Windows* entry. It does not start Windows from inside GRUB, which would make BitLocker ask for
+its recovery key. It tells the firmware to boot Windows next and restarts, so Windows starts
+exactly as it does from the firmware's own boot menu. `sudo ionix-secureboot reboot-windows`
+does the same from a running Ionix.
+
+Kernel, GRUB and shim updates are signed and put in place by a pacman hook. Ionix never
+overwrites another system's fallback loader (`EFI/BOOT/BOOTX64.EFI`) on a shared ESP, and
+needs about 6 MB on it, so Windows' small default ESP is enough.
 
 ### First login
 

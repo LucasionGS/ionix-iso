@@ -28,8 +28,12 @@ PIDFILE = os.path.join(RUNDIR, "qemu.pid")
 LOGFILE = os.path.join(RUNDIR, "qemu.log")
 SERIALLOG = os.path.join(RUNDIR, "serial.log")
 LASTSHOT = os.path.join(RUNDIR, "_dims.png")
+SWTPM_PIDFILE = os.path.join(RUNDIR, "swtpm.pid")
+SWTPM_SOCK = os.path.join(RUNDIR, "swtpm.sock")
+SWTPM_LOG = os.path.join(RUNDIR, "swtpm.log")
 
 OVMF_CODE = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
+OVMF_CODE_SECBOOT = "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd"
 OVMF_VARS = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 
 ABS_MAX = 32767
@@ -190,6 +194,58 @@ def vm_pid():
     return pid
 
 
+def pid_from(path):
+    try:
+        with open(path) as fh:
+            pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    return pid
+
+
+def stop_swtpm():
+    """Stop the swtpm this run started (by pidfile). swtpm also exits by itself
+    once QEMU drops the control connection."""
+    pid = pid_from(SWTPM_PIDFILE)
+    if not pid:
+        return
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(25):
+        if pid_from(SWTPM_PIDFILE) is None:
+            return
+        time.sleep(0.2)
+    os.kill(pid, signal.SIGKILL)
+
+
+def start_swtpm(state_dir):
+    state_dir = os.path.abspath(state_dir)
+    if len(SWTPM_SOCK.encode()) > 100:
+        sys.exit(f"swtpm socket path is too long: {SWTPM_SOCK}")
+    os.makedirs(state_dir, exist_ok=True)
+    for stale in (SWTPM_SOCK, SWTPM_PIDFILE):
+        if os.path.exists(stale):
+            os.unlink(stale)
+    # --terminate: swtpm exits when QEMU disconnects, so a powered-off VM never
+    # leaves a TPM emulator behind.
+    subprocess.Popen(
+        ["swtpm", "socket", "--tpm2", "--terminate",
+         "--tpmstate", f"dir={state_dir}",
+         "--ctrl", f"type=unixio,path={SWTPM_SOCK}",
+         "--pid", f"file={SWTPM_PIDFILE}",
+         "--log", f"file={SWTPM_LOG}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(50):
+        if os.path.exists(SWTPM_SOCK) and pid_from(SWTPM_PIDFILE):
+            return
+        time.sleep(0.1)
+    sys.exit(f"swtpm did not start, see {SWTPM_LOG}")
+
+
 def do_start(args):
     if vm_pid():
         sys.exit("a VM is already running; run `vmctl.py quit` first")
@@ -211,27 +267,59 @@ def do_start(args):
     if args.fresh_disk and os.path.exists(disk):
         os.unlink(disk)
     if not os.path.exists(disk):
-        subprocess.run(["qemu-img", "create", "-f", "qcow2", disk, args.size],
-                       check=True, stdout=subprocess.DEVNULL)
+        if args.backing:
+            # An overlay: the backing file is only ever read, so it can be
+            # shared (and read-only) between any number of runs.
+            subprocess.run(["qemu-img", "create", "-f", "qcow2", "-b",
+                            os.path.abspath(args.backing), "-F", "qcow2", disk],
+                           check=True, stdout=subprocess.DEVNULL)
+        else:
+            subprocess.run(["qemu-img", "create", "-f", "qcow2", disk, args.size],
+                           check=True, stdout=subprocess.DEVNULL)
     if args.fresh_disk and os.path.exists(efivars):
         os.unlink(efivars)
     if not os.path.exists(efivars):
-        shutil.copy(OVMF_VARS, efivars)
+        shutil.copy(args.vars_template or OVMF_VARS, efivars)
 
+    windows = args.profile == "windows"
+    if args.tpm:
+        start_swtpm(args.tpm_state or os.path.join(RUNDIR, "tpm"))
+
+    code = OVMF_CODE_SECBOOT if args.secboot else OVMF_CODE
     cmd = [
         "qemu-system-x86_64",
         "-enable-kvm", "-m", args.memory, "-smp", args.cpus, "-cpu", "host",
-        "-machine", "q35",
-        "-drive", f"if=pflash,format=raw,readonly=on,file={OVMF_CODE}",
-        "-drive", f"if=pflash,format=raw,file={efivars}",
-        "-drive", f"file={disk},format=qcow2,if=virtio",
+        # Secure Boot needs SMM so the variable store can only be written from
+        # firmware, and OVMF cannot do S3 with SMM.
+        "-machine", "q35,smm=on" if args.secboot else "q35",
     ]
+    if args.secboot:
+        cmd += ["-global", "driver=cfi.pflash01,property=secure,value=on",
+                "-global", "ICH9-LPC.disable_s3=1"]
+    cmd += [
+        "-drive", f"if=pflash,format=raw,readonly=on,file={code}",
+        "-drive", f"if=pflash,format=raw,file={efivars}",
+    ]
+    if windows:
+        # Stock Windows has no virtio drivers: SATA disk and cdroms on q35's own
+        # AHCI controller (ide.N), e1000e, a USB tablet and the PS/2 keyboard
+        # q35 already has. bootindex puts the DVD before the disk, so a blank
+        # disk boots Setup and an installed one falls through to Windows.
+        cmd += ["-drive", f"file={disk},format=qcow2,if=none,id=sysdisk",
+                "-device", "ide-hd,drive=sysdisk,bus=ide.0,rotation_rate=1,bootindex=2"]
+    else:
+        cmd += ["-drive", f"file={disk},format=qcow2,if=virtio"]
     # virtio-vga-gl + egl-headless puts the scanout on a dmabuf as soon as the
     # guest's virtio-gpu driver takes over, and QMP screendump cannot read that
     # back -- every capture fails with "no surface". Plain 2D virtio-vga keeps a
     # host-side surface alive for the whole boot, at the cost of software GL in
     # the guest. Screenshots are the entire point here, so 2D is the default.
-    if args.gl:
+    if windows:
+        # Plain VGA: Windows' inbox display driver takes the firmware mode, and
+        # screendump can always read it.
+        cmd += ["-device", f"VGA,xres={args.width},yres={args.height}",
+                "-display", "gtk,zoom-to-fit=on" if args.headed else "none"]
+    elif args.gl:
         cmd += [
             "-device", f"virtio-vga-gl,xres={args.width},yres={args.height}",
             "-display", f"egl-headless,rendernode={args.rendernode}",
@@ -244,11 +332,19 @@ def do_start(args):
             "-device", f"virtio-vga,xres={args.width},yres={args.height}",
             "-display", "gtk,zoom-to-fit=on" if args.headed else "none",
         ]
+    if windows:
+        cmd += ["-device", "qemu-xhci,id=xhci",
+                "-device", "usb-tablet,bus=xhci.0"]   # absolute pointer
+    else:
+        cmd += ["-device", "virtio-tablet-pci",   # absolute pointer: clicks land where told
+                "-device", "virtio-keyboard-pci"]
+    netdev = "user,id=net0"
+    if args.restrict_net:
+        netdev += ",restrict=on"
+    netdev += "".join(f",hostfwd=tcp:127.0.0.1:{f.replace(':', '-:')}" for f in args.forward)
     cmd += [
-        "-device", "virtio-tablet-pci",   # absolute pointer: clicks land where told
-        "-device", "virtio-keyboard-pci",
-        "-netdev", "user,id=net0" + "".join(f",hostfwd=tcp:127.0.0.1:{f.replace(':', '-:')}" for f in args.forward),
-        "-device", "virtio-net-pci,netdev=net0",
+        "-netdev", netdev,
+        "-device", "e1000e,netdev=net0" if windows else "virtio-net-pci,netdev=net0",
         "-qmp", f"unix:{QMP_SOCK},server=on,wait=off",
         "-pidfile", PIDFILE,
         # Kernel console to a file: the only way to see why a boot died once the
@@ -256,11 +352,28 @@ def do_start(args):
         "-serial", f"file:{SERIALLOG}",
         "-name", "ionix-test",
     ]
-    if args.iso:
-        cmd += ["-drive", f"file={os.path.abspath(args.iso)},media=cdrom,readonly=on",
-                "-boot", "menu=off,order=dc"]
+    if args.tpm:
+        cmd += ["-chardev", f"socket,id=chrtpm,path={SWTPM_SOCK}",
+                "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+                "-device", "tpm-tis,tpmdev=tpm0"]
+    if windows:
+        if args.iso:
+            cmd += ["-drive", f"file={os.path.abspath(args.iso)},media=cdrom,readonly=on,if=none,id=cd0",
+                    "-device", "ide-cd,drive=cd0,id=cdrom0,bus=ide.1,bootindex=1"]
+        if args.cdrom2:
+            cmd += ["-drive", f"file={os.path.abspath(args.cdrom2)},media=cdrom,readonly=on,if=none,id=cd1",
+                    "-device", "ide-cd,drive=cd1,id=cdrom1,bus=ide.2"]
+        if args.results_disk:
+            cmd += ["-drive", f"file={os.path.abspath(args.results_disk)},format=raw,if=none,id=results",
+                    "-device", "ide-hd,drive=results,bus=ide.3"]
     else:
-        cmd += ["-boot", "order=c"]
+        if args.iso:
+            cmd += ["-drive", f"file={os.path.abspath(args.iso)},media=cdrom,readonly=on"]
+        if args.cdrom2:
+            cmd += ["-drive", f"file={os.path.abspath(args.cdrom2)},media=cdrom,readonly=on"]
+        if args.results_disk:
+            cmd += ["-drive", f"file={os.path.abspath(args.results_disk)},format=raw,if=virtio"]
+        cmd += ["-boot", "menu=off,order=dc" if args.iso else "order=c"]
 
     log = open(LOGFILE, "wb")
     subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
@@ -284,6 +397,7 @@ def do_start(args):
 def do_quit(args):
     pid = vm_pid()
     if not pid:
+        stop_swtpm()
         print("no VM running")
         return
     try:
@@ -292,11 +406,20 @@ def do_quit(args):
         os.kill(pid, signal.SIGTERM)
     for _ in range(50):
         if vm_pid() is None:
+            stop_swtpm()
             print("stopped")
             return
         time.sleep(0.2)
     os.kill(pid, signal.SIGKILL)
+    stop_swtpm()
     print("killed")
+
+
+def do_eject(args):
+    """Eject a cdrom of the windows profile (cdrom0 = --iso, cdrom1 = --cdrom2).
+    BitLocker refuses to start while a bootable disc is in the machine."""
+    Qmp().cmd("eject", id=args.device, force=True)
+    print(f"ejected {args.device}")
 
 
 def do_powerdown(args):
@@ -308,6 +431,7 @@ def do_waitoff(args):
     deadline = time.time() + args.timeout
     while time.time() < deadline:
         if vm_pid() is None:
+            stop_swtpm()
             print("vm is off")
             return
         time.sleep(2)
@@ -443,6 +567,29 @@ def main():
     s.add_argument("--rendernode", default="/dev/dri/renderD128")
     s.add_argument("--forward", action="append", default=[], metavar="HOST:GUEST",
                    help="forward a localhost TCP port to the guest, e.g. 2222:22 for ssh")
+    s.add_argument("--secboot", action="store_true",
+                   help="Secure Boot firmware (OVMF_CODE.secboot, SMM, secure pflash)")
+    s.add_argument("--vars-template", metavar="PATH",
+                   help="EFI vars copied to --efivars when it does not exist yet "
+                        "(default: the stock OVMF_VARS)")
+    s.add_argument("--tpm", action="store_true",
+                   help="TPM 2.0: start swtpm and attach it as tpm-tis; swtpm is "
+                        "stopped when the VM quits or powers off")
+    s.add_argument("--tpm-state", metavar="DIR",
+                   help="swtpm state dir (default: <rundir>/tpm)")
+    s.add_argument("--profile", choices=["default", "windows"], default="default",
+                   help="device set: default is virtio; windows is SATA/AHCI disk "
+                        "and cdroms, e1000e, xHCI + usb-tablet, plain VGA")
+    s.add_argument("--backing", metavar="PATH",
+                   help="when --disk does not exist, create it as a qcow2 overlay "
+                        "of this (read-only) backing file instead of a blank disk")
+    s.add_argument("--cdrom2", metavar="ISO",
+                   help="a second cdrom (e.g. the autounattend ISO)")
+    s.add_argument("--results-disk", metavar="IMG",
+                   help="attach this raw image as an extra disk (e.g. a small FAT image)")
+    s.add_argument("--restrict-net", action="store_true",
+                   help="user networking with restrict=on: the guest has a link but "
+                        "no route to the host or the internet")
     s.add_argument("--headed", action="store_true",
                    help="show the VM in a window on the host desktop (2D only)")
     s.add_argument("--gl", action="store_true",
@@ -491,6 +638,10 @@ def main():
     s.add_argument("direction", choices=["up", "down"])
     s.add_argument("count", nargs="?", type=int, default=3)
     s.set_defaults(func=do_scroll)
+
+    s = sub.add_parser("eject", help="eject a windows-profile cdrom")
+    s.add_argument("device", choices=["cdrom0", "cdrom1"])
+    s.set_defaults(func=do_eject)
 
     s = sub.add_parser("powerdown", help="ACPI shutdown request")
     s.set_defaults(func=do_powerdown)

@@ -1,0 +1,19 @@
+# Keeps the boot chain bootable under Secure Boot across updates: a new kernel
+# is signed with the machine's key (after 90-mkinitcpio-install has copied it to
+# /boot), and a GRUB or shim upgrade is installed onto the
+# ESP again, since what boots is the copy there, not the package's. Does nothing
+# on a system without /etc/ionix/secureboot (one ionix-grub-install did not set
+# up).
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/grub/x86_64-efi/*
+Target = usr/share/shim-signed/*
+
+[Action]
+Description = Updating the Secure Boot chain...
+When = PostTransaction
+Exec = /usr/bin/ionix-secureboot hook
+NeedsTargets

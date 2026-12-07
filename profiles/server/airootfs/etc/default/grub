@@ -8,6 +8,10 @@ GRUB_CMDLINE_LINUX=""
 
 # Disable os-prober: a server boots one system.
 GRUB_DISABLE_OS_PROBER=true
+# GRUB 2.16 lists every firmware boot entry (network, USB, firmware apps) as
+# "(EFI BootNext)"; Ionix adds a single "Windows" entry instead
+# (/etc/grub.d/35_ionix-windows).
+GRUB_DISABLE_BOOTNEXT=true
 
 GRUB_PRELOAD_MODULES="part_gpt part_msdos btrfs"
 GRUB_THEME="/boot/grub/themes/ionix/theme.txt"

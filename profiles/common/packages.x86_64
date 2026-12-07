@@ -28,6 +28,7 @@ memtest86+
 memtest86+-efi
 edk2-shell
 mokutil
+sbsigntools
 
 # --- Filesystem tools ---
 btrfs-progs

@@ -1,0 +1,613 @@
+#!/usr/bin/env bash
+# Ionix Secure Boot.
+#
+# Every Ionix install has its own signing keys, made by `prepare` in the
+# installer (never on the ISO, or every install would trust the same key). The
+# db key signs GRUB and the kernels. The firmware starts
+# Microsoft-signed shim in every case (see ionix-grub-install for why GRUB
+# needs it), and shim accepts GRUB and the kernel if either the firmware's db
+# or shim's MokList holds our key. Turning Secure Boot on is getting the key
+# into one of the two:
+#
+#   keys  (default) sbctl enrolls our PK/KEK/db *together with* Microsoft's KEK
+#         and db, so Windows, shim, option ROMs and Windows Update's db/dbx
+#         updates keep working. Needs the firmware in Setup Mode once.
+#   mok   The firmware is left as shipped. Our db key is queued with mokutil
+#         and confirmed in MokManager on the next boot. Needs the firmware to
+#         trust Microsoft's third-party UEFI CA, which signs shim.
+#
+# The mode is recorded in /etc/ionix/secureboot. A pacman hook calls `hook`, so
+# new kernels are signed and a GRUB or shim upgrade reaches the ESP.
+
+set -euo pipefail
+
+VERSION=1.0.0
+CONFIG=/etc/ionix/secureboot
+STATE_DIR=/var/lib/ionix/secureboot
+KEYDIR=/var/lib/sbctl/keys
+EFI_GLOBAL=8be4df61-93ca-11d2-aa0d-00e098032b8c
+EFIVARS=/sys/firmware/efi/efivars
+BOOTLOADER_ID=Ionix
+
+MODE=none
+ESP=/boot/efi
+QUIET=false
+CONFIG_LOADED=false
+ASSUME_YES=false
+
+if [[ -t 1 ]]; then
+    C_DIM=$'\033[2m'; C_ACC=$'\033[38;5;141m'; C_OK=$'\033[38;5;77m'
+    C_WARN=$'\033[38;5;214m'; C_ERR=$'\033[38;5;203m'; C_OFF=$'\033[0m'
+else
+    C_DIM=; C_ACC=; C_OK=; C_WARN=; C_ERR=; C_OFF=
+fi
+
+say()  { $QUIET || printf '%s\n' "$*"; }
+ok()   { $QUIET || printf '%s✓%s %s\n' "$C_OK" "$C_OFF" "$*"; }
+info() { $QUIET || printf '%s·%s %s\n' "$C_DIM" "$C_OFF" "$*"; }
+warn() { printf '%s!%s %s\n' "$C_WARN" "$C_OFF" "$*" >&2; }
+die()  { printf '%s✗%s %s\n' "$C_ERR" "$C_OFF" "$*" >&2; exit 1; }
+
+require_root() {
+    [[ $EUID -eq 0 ]] || die "This needs root: sudo ionix-secureboot $*"
+}
+
+# Ask "question? [y/N]"; only "y" says yes. --yes answers for the user.
+confirm() {
+    $ASSUME_YES && return 0
+    [[ -t 0 ]] || die "Refusing to continue without a terminal to ask on. Pass --yes to confirm."
+    local reply
+    read -r -p "$1 [y/N]: " reply
+    [[ "$reply" == y ]]
+}
+
+# --- config ------------------------------------------------------------------
+
+# Read MODE and ESP from the config file (plain KEY=value lines, never sourced).
+load_config() {
+    $CONFIG_LOADED && return 0
+    CONFIG_LOADED=true
+    [[ -r "$CONFIG" ]] || return 0
+    local key value
+    while IFS='=' read -r key value; do
+        case "$key" in
+            MODE) MODE="$value" ;;
+            ESP) ESP="$value" ;;
+        esac
+    done < <(grep -E '^[A-Z_]+=' "$CONFIG")
+}
+
+save_config() {
+    mkdir -p "$(dirname "$CONFIG")"
+    cat > "$CONFIG" <<EOF
+# Written by ionix-secureboot; read by it and by ionix-grub-install.
+# MODE: none (not set up), keys (own keys in firmware db) or mok (key in MokList).
+MODE=$MODE
+ESP=$ESP
+EOF
+}
+
+# Whether DIR is itself the mount point of a FAT filesystem.
+esp_mounted_at() {
+    [[ -n "$1" && "$(findmnt -no FSTYPE --mountpoint "$1" 2>/dev/null | sed -n 1p)" == vfat ]]
+}
+
+# The ESP: the configured one if mounted, else the usual mount points.
+detect_esp() {
+    local dir
+    for dir in "$ESP" /boot/efi /efi /boot; do
+        if esp_mounted_at "$dir"; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# --- firmware state ----------------------------------------------------------
+
+# One byte of a global EFI variable (after its 4 attribute bytes), or nothing.
+efi_byte() {
+    local file="$EFIVARS/$1-$EFI_GLOBAL"
+    [[ -r "$file" ]] || return 0
+    od -An -tu1 -j4 -N1 "$file" | tr -d ' '
+}
+
+is_uefi() { [[ -d "$EFIVARS" ]]; }
+secure_boot_on() { [[ "$(efi_byte SecureBoot)" == 1 ]]; }
+setup_mode_on() { [[ "$(efi_byte SetupMode)" == 1 ]]; }
+has_keys() { [[ -f "$KEYDIR/db/db.key" && -f "$KEYDIR/db/db.pem" ]]; }
+
+# Common names of the certificates in the firmware's db.
+db_cert_names() {
+    # No db at all (Setup Mode after "delete all keys") makes mokutil fail.
+    { mokutil --db 2>/dev/null || true; } | sed -n 's/.*Subject:.*CN=\([^,]*\).*/\1/p'
+}
+
+# Whether the firmware trusts Microsoft's third-party UEFI CA, which signs shim.
+third_party_ca_in_db() {
+    # Captured first: under pipefail, grep -q quitting early would SIGPIPE the
+    # producer and fail the whole pipeline.
+    local names
+    names="$(db_cert_names)"
+    grep -qE '^(Microsoft Corporation UEFI CA 2011|Microsoft UEFI CA 2023)$' <<< "$names"
+}
+
+# Our db certificate in DER, which is what mokutil enrolls.
+db_der() {
+    local der="$STATE_DIR/ionix-db.der"
+    mkdir -p "$STATE_DIR"
+    openssl x509 -in "$KEYDIR/db/db.pem" -outform DER -out "$der"
+    printf '%s\n' "$der"
+}
+
+# Our db certificate's SHA1 fingerprint the way mokutil prints it (aa:bb:...).
+db_fingerprint() {
+    openssl x509 -in "$KEYDIR/db/db.pem" -noout -fingerprint -sha1 | sed 's/.*=//' | tr 'A-F' 'a-f'
+}
+
+# "enrolled", "pending" or "no": our db key in MokList.
+mok_state() {
+    has_keys && command -v mokutil >/dev/null || { echo no; return; }
+    local fp enrolled queued
+    fp="$(db_fingerprint)"
+    enrolled="$(mokutil --list-enrolled 2>/dev/null || true)"
+    queued="$(mokutil --list-new 2>/dev/null || true)"
+    if grep -qiF "$fp" <<< "$enrolled"; then echo enrolled
+    elif grep -qiF "$fp" <<< "$queued"; then echo pending
+    else echo no
+    fi
+}
+
+# Whether our db certificate is in the firmware's db (own-keys mode done).
+own_key_in_db() {
+    has_keys || return 1
+    local db
+    db="$(mokutil --db 2>/dev/null || true)"
+    grep -qiF "$(db_fingerprint)" <<< "$db"
+}
+
+# The firmware boot entry for Windows Boot Manager, as its 4-digit number.
+windows_boot_entry() {
+    is_uefi || return 1
+    local line
+    # Boot0000* Windows Boot Manager	HD(1,GPT,...)/\EFI\Microsoft\Boot\bootmgfw.efi
+    line="$(efibootmgr 2>/dev/null | grep -iE '^Boot[0-9A-F]{4}.*\\EFI\\Microsoft\\Boot\\bootmgfw\.efi' | sed -n 1p)"
+    [[ -n "$line" ]] || line="$(efibootmgr 2>/dev/null | grep -E '^Boot[0-9A-F]{4}\*? Windows Boot Manager' | sed -n 1p)"
+    [[ -n "$line" ]] || return 1
+    sed -E 's/^Boot([0-9A-F]{4}).*/\1/' <<< "$line"
+}
+
+# Partitions holding a BitLocker volume, one per line.
+bitlocker_volumes() {
+    { lsblk -rno PATH,FSTYPE 2>/dev/null || true; } | awk '$2 == "BitLocker" { print $1 }'
+}
+
+# --- signing -----------------------------------------------------------------
+
+# Every file that has to carry our signature, existing ones only.
+# EFI/BOOT/BOOTX64.EFI, if it is the copy ionix-grub-install recorded as ours.
+fallback_if_ours() {
+    local fallback recorded
+    fallback="$(find "$ESP/EFI" -maxdepth 2 -ipath "$ESP/EFI/boot/bootx64.efi" 2>/dev/null | sed -n 1p || true)"
+    recorded="$(cat "$STATE_DIR/fallback.sha256" 2>/dev/null || true)"
+    if [[ -n "$fallback" && -n "$recorded" && "$(sha256sum "$fallback" | awk '{print $1}')" == "$recorded" ]]; then
+        printf '%s\n' "$fallback"
+    fi
+    return 0
+}
+
+sign_targets() {
+    local dir="$ESP/EFI/$BOOTLOADER_ID" fallback
+    [[ -f "$dir/grubx64.efi" ]] && echo "$dir/grubx64.efi"
+    # The EFI/BOOT copy, only if it is ours. With shim, BOOTX64.EFI is shim
+    # (Microsoft's signature) and GRUB sits next to it.
+    fallback="$(fallback_if_ours)"
+    if [[ -n "$fallback" ]]; then
+        if [[ -f "$dir/shimx64.efi" ]]; then
+            [[ -f "$(dirname "$fallback")/grubx64.efi" ]] && echo "$(dirname "$fallback")/grubx64.efi"
+        else
+            echo "$fallback"
+        fi
+    fi
+    local kernel
+    for kernel in /boot/vmlinuz-*; do
+        [[ -f "$kernel" ]] && echo "$kernel"
+    done
+    return 0
+}
+
+# Whether a file carries a signature from our db key. `sbverify --cert` alone
+# is not enough: it passes any file signed through Microsoft's chain, whatever
+# certificate it is given (Windows' boot manager against one made up on the
+# spot), so our certificate must also be among the file's signers. sbctl's keys
+# are self-signed, and for those sbverify does tell two keys with the same
+# subject apart.
+is_signed_by_us() {
+    local cert="$KEYDIR/db/db.pem" subject list
+    [[ -f "$cert" && -f "$1" ]] || return 1
+    subject="$(openssl x509 -in "$cert" -noout -subject -nameopt compat 2>/dev/null)" || return 1
+    list="$(sbverify --list "$1" 2>/dev/null)" || return 1
+    grep -qxF " - subject: ${subject#subject=}" <<< "$list" || return 1
+    sbverify --cert "$cert" "$1" >/dev/null 2>&1
+}
+
+# Keep sbctl's list of files to sign (its own pacman hook re-signs them all) in
+# step with our targets, in the places Ionix owns only: EFI/Ionix, an EFI/BOOT
+# we wrote, and kernels gone from /boot. Left in, a path that once held GRUB and
+# now holds shim (EFI/BOOT after the first shim install) would get our
+# signature added to shim. Files the user added for other systems stay.
+# A vanished file in those places goes too, wherever EFI/BOOT belongs: one
+# left listed makes `sbctl sign-all`, and so sbctl's pacman hook, fail.
+prune_sbctl_db() {
+    esp_mounted_at "$ESP" || return 0
+    local -A wanted=()
+    local file ours_boot=false lower
+    while read -r file; do wanted[$file]=1; done < <(sign_targets)
+    [[ -n "$(fallback_if_ours)" ]] && ours_boot=true
+    while read -r file; do
+        [[ -n "${wanted[$file]:-}" ]] && continue
+        lower="${file,,}"
+        if [[ "$lower" == "${ESP,,}/efi/${BOOTLOADER_ID,,}/"* ]] \
+            || { $ours_boot && [[ "$lower" == "${ESP,,}/efi/boot/"* ]]; } \
+            || [[ ! -e "$file" && ( "$file" == /boot/vmlinuz-* || "$lower" == "${ESP,,}/efi/boot/"* ) ]]; then
+            sbctl remove-file "$file" >/dev/null 2>&1 || true
+        fi
+    done < <(sbctl_files)
+}
+
+# Every path in sbctl's list. `sbctl list-files --json` leaves out files that
+# no longer exist, so read its database, falling back to that where it is not.
+sbctl_files() {
+    local db="${KEYDIR%/keys}/files.json"
+    if [[ -f "$db" ]]; then
+        grep -o '"file": *"[^"]*"' "$db" || true
+    else
+        { sbctl list-files --json 2>/dev/null || true; } | grep -o '"file": *"[^"]*"' || true
+    fi | sed 's/^"file": *"//; s/"$//'
+}
+
+# --- commands ----------------------------------------------------------------
+
+cmd_status() {
+    load_config
+    local esp state
+    esp="$(detect_esp || true)"
+    [[ -n "$esp" ]] && ESP="$esp"
+
+    say "${C_ACC}Ionix Secure Boot${C_OFF}"
+    if ! is_uefi; then
+        say "  Firmware     legacy BIOS boot: Secure Boot does not apply"
+        return 0
+    fi
+    if setup_mode_on; then state="${C_WARN}setup mode${C_OFF} (keys cleared, ready for \`enroll\`)"
+    elif secure_boot_on; then state="${C_OK}on${C_OFF}"
+    else state="${C_WARN}off${C_OFF}"
+    fi
+    say "  Secure Boot  $state"
+    say "  Mode         $MODE"
+    if has_keys; then say "  Keys         ${C_OK}made${C_OFF} ($KEYDIR)"
+    else say "  Keys         ${C_WARN}none${C_OFF}, run \`sudo ionix-secureboot prepare\`"
+    fi
+
+    if [[ $EUID -eq 0 ]]; then
+        local names
+        names="$(db_cert_names | paste -sd, | sed 's/,/, /g')"
+        say "  Firmware db  ${names:-empty}"
+        if own_key_in_db; then say "               ${C_OK}✓${C_OFF} this machine's key is in db"; fi
+        # dbx is the revocation list. "Delete all keys" in a firmware menu clears
+        # it with the rest, and nothing here or in sbctl restores it; Windows
+        # Update only adds its own updates over time.
+        local dbx="$EFIVARS/dbx-d719b2cb-3d3a-4596-a3bc-dad00e67656f" size=0
+        [[ -r "$dbx" ]] && size="$(stat -c %s "$dbx")"
+        # An EFI_SIGNATURE_LIST of SHA-256 hashes: 28-byte header, 48 bytes per entry.
+        if ((size > 4)); then say "  dbx          $(( (size - 4 - 28) / 48 )) or so entries ($((size - 4)) bytes)"
+        else say "  dbx          ${C_WARN}empty${C_OFF}: revoked boot loaders are not blocked. Restore the factory keys' dbx in the firmware, or let Windows Update apply its dbx updates."
+        fi
+        if third_party_ca_in_db; then say "               ${C_OK}✓${C_OFF} Microsoft third-party UEFI CA (shim can start)"
+        else say "               ${C_WARN}!${C_OFF} no Microsoft third-party UEFI CA (shim cannot start)"
+        fi
+        local mok
+        mok="$(mok_state)"
+        if [[ "$MODE" == mok || "$mok" != no ]]; then say "  MOK          $mok"; fi
+        if has_keys; then
+            say "  Signed"
+            local file
+            while read -r file; do
+                if is_signed_by_us "$file"; then say "    ${C_OK}✓${C_OFF} $file"
+                else say "    ${C_ERR}✗${C_OFF} $file"
+                fi
+            done < <(sign_targets)
+        fi
+    else
+        info "Run as root to see the firmware db and which files are signed."
+    fi
+
+    local windows volumes
+    if windows="$(windows_boot_entry)"; then
+        say "  Windows      Boot$windows \"Windows Boot Manager\""
+        # The GRUB entry names the number grub-mkconfig saw (35_ionix-windows).
+        if [[ -r /boot/grub/grub.cfg ]]; then
+            local in_menu
+            in_menu="$(sed -n "/'ionix-windows'/,/}/s/.*bootnext \([0-9A-Fa-f]\{4\}\).*/\1/p" /boot/grub/grub.cfg | sed -n 1p)"
+            if [[ -z "$in_menu" ]]; then
+                say "               ${C_WARN}!${C_OFF} not in the GRUB menu; run: sudo grub-mkconfig -o /boot/grub/grub.cfg"
+            elif [[ "${in_menu^^}" != "${windows^^}" ]]; then
+                say "               ${C_WARN}!${C_OFF} the GRUB menu still names Boot$in_menu; run: sudo grub-mkconfig -o /boot/grub/grub.cfg"
+            else
+                say "               ${C_OK}✓${C_OFF} \"Windows\" in the GRUB menu restarts into it (BootNext)"
+            fi
+        fi
+    else
+        say "  Windows      no firmware entry"
+    fi
+    volumes="$(bitlocker_volumes | paste -sd' ')"
+    [[ -n "$volumes" ]] && say "  BitLocker    $volumes"
+    return 0
+}
+
+cmd_prepare() {
+    require_root prepare
+    load_config
+    local esp
+    esp="$(detect_esp || true)"
+    [[ -n "$esp" ]] && ESP="$esp"
+    if has_keys; then
+        info "Signing keys already exist in $KEYDIR."
+    else
+        info "Creating this machine's Secure Boot signing keys..."
+        sbctl create-keys >/dev/null
+        ok "Keys created in $KEYDIR"
+    fi
+    [[ -f "$CONFIG" ]] || save_config
+    cmd_sign
+}
+
+cmd_sign() {
+    load_config
+    while (($#)); do
+        case "$1" in
+            -e|--esp) ESP="${2:?--esp needs a directory}"; shift ;;
+            *) printf 'Unknown option: %s\n' "$1" >&2; return 2 ;;
+        esac
+        shift
+    done
+    require_root sign
+    has_keys || die "No signing keys yet. Run: sudo ionix-secureboot prepare"
+    local file failed=0 fallback recorded
+    while read -r file; do
+        if is_signed_by_us "$file"; then
+            sbctl sign -s "$file" >/dev/null 2>&1 || true   # keep it in sbctl's list
+            continue
+        fi
+        if sbctl sign -s "$file" >/dev/null; then ok "Signed $file"
+        else warn "Could not sign $file"; failed=1
+        fi
+    done < <(sign_targets)
+    # A signed fallback copy no longer matches the hash ionix-grub-install kept.
+    fallback="$(find "$ESP/EFI" -maxdepth 2 -ipath "$ESP/EFI/boot/bootx64.efi" 2>/dev/null | sed -n 1p || true)"
+    recorded="$(cat "$STATE_DIR/fallback.sha256" 2>/dev/null || true)"
+    if [[ -n "$fallback" && -n "$recorded" && ! -f "$ESP/EFI/$BOOTLOADER_ID/shimx64.efi" ]] && is_signed_by_us "$fallback"; then
+        sha256sum "$fallback" | awk '{print $1}' > "$STATE_DIR/fallback.sha256"
+    fi
+    prune_sbctl_db
+    return "$failed"
+}
+
+# Enroll own keys in the firmware, next to Microsoft's.
+enroll_keys() {
+    if ! setup_mode_on; then
+        say "The firmware is not in Setup Mode, so it will not accept new keys."
+        say ""
+        say "In the firmware settings, find Secure Boot and choose the option that"
+        say "clears or deletes the keys (\"Reset to Setup Mode\", \"Delete all Secure Boot"
+        say "keys\" or \"Clear Secure Boot keys\"; not \"Restore factory keys\"). Leave Secure"
+        say "Boot itself off, boot Ionix and run this again."
+        say ""
+        if confirm "Restart into the firmware settings now?"; then
+            systemctl reboot --firmware-setup
+        fi
+        return 1
+    fi
+
+    local args=(--microsoft)
+    # The firmware's own default db (an OEM's certificates for its own option
+    # ROMs or tools) stays trusted too, where the firmware has one.
+    [[ -e "$EFIVARS/dbDefault-$EFI_GLOBAL" ]] && args+=(--firmware-builtin=db)
+    # The kernel marks the key variables immutable so a stray write cannot
+    # brick the firmware; sbctl refuses to touch them until that is lifted.
+    local var
+    for var in "$EFIVARS"/{PK,KEK,db,dbx}-*; do
+        [[ -e "$var" ]] && chattr -i "$var"
+    done
+    info "Enrolling this machine's keys with Microsoft's (sbctl enroll-keys ${args[*]})..."
+    sbctl enroll-keys "${args[@]}" || die "sbctl could not enroll the keys; its message above says why."
+    MODE=keys
+    save_config
+    ok "Keys enrolled. The firmware now trusts this machine's key and Microsoft's."
+    say ""
+    say "Next: restart, turn Secure Boot on in the firmware settings (some firmware"
+    say "already did), and check with: sudo ionix-secureboot status"
+}
+
+# Queue our db key for MokList, to be confirmed in MokManager on the next boot.
+enroll_mok() {
+    local password="$1"
+    if ! third_party_ca_in_db; then
+        die "The firmware does not trust Microsoft's third-party UEFI CA, which signs shim. Turn on \"Allow Microsoft 3rd Party UEFI CA\" (or similar) in the firmware settings, or enroll own keys instead: sudo ionix-secureboot enroll"
+    fi
+    MODE=mok
+    save_config
+    local der state
+    der="$(db_der)"
+    state="$(mok_state)"
+    if [[ "$state" == enrolled ]]; then
+        ok "This machine's key is already in MokList."
+    elif [[ "$state" == pending ]]; then
+        ok "This machine's key is already queued for MokManager."
+    else
+        say ""
+        say "Choose a one-time password. MokManager asks for it once, on the next boot."
+        if [[ -n "$password" ]]; then
+            # On stdin, which mokutil reads when it is not a terminal: printf is
+            # a builtin, so the password never shows in a process list.
+            printf '%s\n%s\n' "$password" "$password" | mokutil --import "$der" >/dev/null
+        else
+            mokutil --import "$der"
+        fi
+        ok "Key queued for MokManager."
+    fi
+    say ""
+    say "Next: restart with Secure Boot on. A blue MokManager screen appears:"
+    say "  Enroll MOK → Continue → Yes → type the password → Reboot."
+    say "Then check with: sudo ionix-secureboot status"
+}
+
+cmd_enroll() {
+    local use_mok=false password=""
+    while (($#)); do
+        case "$1" in
+            -m|--mok|-s|--shim) use_mok=true ;;
+            -y|--yes) ASSUME_YES=true ;;
+            --password-stdin) IFS= read -r password || die "--password-stdin: no password on stdin." ;;
+            *) usage_enroll >&2; printf '\nUnknown option: %s\n' "$1" >&2; return 2 ;;
+        esac
+        shift
+    done
+    require_root enroll
+    load_config
+    is_uefi || die "This machine did not boot with UEFI; Secure Boot does not apply."
+    local esp
+    esp="$(detect_esp)" || die "No mounted EFI system partition found (looked at $ESP, /boot/efi, /efi, /boot). Mount it first."
+    ESP="$esp"
+    has_keys || cmd_prepare
+
+    local volumes
+    volumes="$(bitlocker_volumes | paste -sd' ')"
+    # The firmware entry must name shim, and the chain must be signed: true
+    # after any Ionix install, but not on one from before shim was always in
+    # front of GRUB, or after a firmware reset dropped the entry.
+    info "Checking GRUB, shim and the firmware boot entry..."
+    ionix-grub-install --quiet --no-mkconfig --esp "$ESP"
+
+    if [[ -n "$volumes" ]] && ! $use_mok; then
+        warn "BitLocker is on for $volumes."
+        say "Enrolling keys changes what BitLocker measures, so Windows will ask for its"
+        say "recovery key once at its next start. To avoid that, first run this in Windows"
+        say "as administrator, then restart into Ionix and enroll:"
+        say ""
+        say "  manage-bde -protectors -disable C: -RebootCount 2"
+        say ""
+        confirm "Continue (BitLocker suspended, or the recovery key is at hand)?" || return 1
+    fi
+
+    if $use_mok; then enroll_mok "$password"; else enroll_keys; fi
+}
+
+cmd_reboot_windows() {
+    while (($#)); do
+        case "$1" in
+            -y|--yes) ASSUME_YES=true ;;
+            *) printf 'Unknown option: %s\n' "$1" >&2; return 2 ;;
+        esac
+        shift
+    done
+    require_root reboot-windows
+    local entry
+    entry="$(windows_boot_entry)" || die "The firmware has no Windows Boot Manager entry. Start Windows from the firmware's boot menu once."
+    confirm "Restart into Windows (Boot$entry) now?" || return 1
+    efibootmgr -q --bootnext "$entry"
+    systemctl reboot
+}
+
+# Called by the pacman hook with the changed paths on stdin.
+cmd_hook() {
+    load_config
+    [[ -f "$CONFIG" ]] || return 0  # not a system ionix-grub-install manages
+    local path grub=false sign=false esp
+    while read -r path; do
+        case "$path" in
+            usr/lib/grub/x86_64-efi/*|usr/share/shim-signed/*) grub=true ;;
+            usr/lib/modules/*/vmlinuz) sign=true ;;
+        esac
+    done
+    if $grub; then
+        if esp="$(detect_esp)"; then
+            ESP="$esp"
+            QUIET=true
+            ionix-grub-install --quiet --no-nvram --no-mkconfig --esp "$ESP" && return 0
+            warn "Updating GRUB on the ESP failed. Run: sudo ionix-grub-install"
+        else
+            warn "The ESP is not mounted, so GRUB on it was not updated. Mount it and run: sudo ionix-grub-install"
+        fi
+    fi
+    if $sign && has_keys; then
+        esp="$(detect_esp || true)"
+        [[ -n "$esp" ]] && ESP="$esp"
+        cmd_sign || warn "Some files are unsigned; with Secure Boot on they will not start. Run: sudo ionix-secureboot sign"
+    fi
+    return 0
+}
+
+usage_enroll() {
+    cat <<EOF
+Make the firmware trust this machine's key, then turn Secure Boot on.
+
+Usage: ionix-secureboot enroll [--mok] [--yes]
+
+Options:
+  -m, --mok                Enroll the key through MokManager instead of the firmware's
+                           db (no Setup Mode needed; --shim works too).
+      --password-stdin     Read the one-time MokManager password from stdin (--mok;
+                           asked otherwise).
+  -y, --yes                Answer yes to the questions.
+EOF
+}
+
+usage() {
+    cat <<EOF
+Ionix Secure Boot: sign Ionix's boot chain with this machine's own key.
+
+Usage: ionix-secureboot <command> [options]
+
+Commands:
+  status                   Show the Secure Boot state, keys and signatures (default).
+  prepare                  Make this machine's keys and sign the boot chain.
+  enroll [--mok]           Make the firmware trust the key: own keys next to Microsoft's,
+                           or with --mok through MokManager.
+  sign [--esp DIR]         Sign GRUB and the kernels again.
+  reboot-windows [--yes]   Restart once into Windows Boot Manager.
+  help                     Show this help.
+  version                  Show the version.
+
+Run "ionix-secureboot help <command>" for more information on a command.
+EOF
+}
+
+main() {
+    local args=()
+    for arg in "$@"; do
+        case "$arg" in
+            -q|--quiet) QUIET=true ;;
+            *) args+=("$arg") ;;
+        esac
+    done
+    set -- "${args[@]}"
+    local cmd="${1:-status}"
+    (($#)) && shift
+    case "$cmd" in
+        status) cmd_status ;;
+        prepare) cmd_prepare ;;
+        enroll|setup) cmd_enroll "$@" ;;
+        sign) cmd_sign "$@" ;;
+        reboot-windows) cmd_reboot_windows "$@" ;;
+        hook) cmd_hook ;;
+        has-keys) has_keys ;;
+        help|-h|--help)
+            if [[ "${1:-}" == enroll ]]; then usage_enroll; else usage; fi ;;
+        version|-v|--version) echo "ionix-secureboot $VERSION" ;;
+        *) usage >&2; printf '\nCommand not found: %s\n' "$cmd" >&2; return 2 ;;
+    esac
+}
+
+main "$@"

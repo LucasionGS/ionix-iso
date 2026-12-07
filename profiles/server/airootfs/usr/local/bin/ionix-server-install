@@ -602,18 +602,18 @@ configure() {
 }
 
 bootloader() {
-    local efi_args=(--target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Ionix)
+    local efi_args=()
 
     step "Installing the bootloader..."
     # Both firmware kinds, so the disk boots wherever it is moved to. Only a
-    # UEFI boot can write a boot entry; the removable-media path below covers
-    # firmware that has none, or forgets it.
+    # UEFI boot can write a boot entry; the EFI/BOOT fallback ionix-grub-install
+    # writes covers firmware that has none, or forgets it.
     run arch-chroot "$TARGET" grub-install --target=i386-pc "$DISK_DEV"
     [[ -d /sys/firmware/efi ]] || efi_args+=(--no-nvram)
-    run arch-chroot "$TARGET" grub-install "${efi_args[@]}"
-    mkdir -p "$TARGET/boot/efi/EFI/BOOT"
-    cp "$TARGET/boot/efi/EFI/Ionix/grubx64.efi" "$TARGET/boot/efi/EFI/BOOT/BOOTX64.EFI"
-    run arch-chroot "$TARGET" grub-mkconfig -o /boot/grub/grub.cfg
+    # This machine's own Secure Boot keys, then GRUB built for Secure Boot and
+    # signed with them; `sudo ionix-secureboot enroll` turns it on later.
+    run arch-chroot "$TARGET" /usr/bin/ionix-secureboot prepare
+    run arch-chroot "$TARGET" /usr/bin/ionix-grub-install "${efi_args[@]}"
 }
 
 finish() {

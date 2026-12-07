@@ -1,0 +1,393 @@
+#!/usr/bin/env bash
+# Install Ionix's UEFI GRUB, ready for Secure Boot whether or not it is on.
+#
+# Both installers call this (the desktop's Calamares shellprocess and
+# ionix-server-install), and so does ionix-secureboot's pacman hook when GRUB
+# or shim is upgraded, so every machine has the same layout on its ESP:
+#
+#   EFI/Ionix/shimx64.efi        Microsoft-signed shim, what the firmware starts
+#   EFI/Ionix/mmx64.efi          MokManager, which shim runs to enroll a MOK
+#   EFI/Ionix/grubx64.efi        GRUB with every module it needs built in (a
+#                                GRUB under Secure Boot may not insmod from
+#                                disk) and an .sbat section (shim wants one)
+#   EFI/BOOT/BOOTX64.EFI         the same chain, only if the path is free or
+#                                holds our own earlier copy: on an ESP shared
+#                                with Windows it is Windows' fallback, not ours
+#
+# plus one NVRAM entry "Ionix" for shim, then grub-mkconfig and, when the
+# machine has signing keys, ionix-secureboot sign.
+#
+# shim is there with Secure Boot off too, and in both of ionix-secureboot's
+# modes, because GRUB needs it: GRUB 2.16 under Secure Boot verifies the kernel
+# (and its font) through shim's shim_lock protocol, and without one it refuses
+# every kernel ("verification requested but nobody cares"), whatever key signed
+# it. shim accepts what the firmware's db trusts as well as its MokList, so
+# with own keys enrolled no MOK is needed. With Secure Boot off shim verifies
+# nothing and simply starts GRUB.
+
+set -euo pipefail
+
+VERSION=1.0.0
+CONFIG=/etc/ionix/secureboot
+STATE_DIR=/var/lib/ionix/secureboot
+GRUB_MOD_DIR=/usr/lib/grub/x86_64-efi
+SHIM_DIR=/usr/share/shim-signed
+KEYDIR=/var/lib/sbctl/keys
+USE_SHIM=true
+GRUB_SBAT=/usr/share/grub/sbat.csv
+BOOTLOADER_ID=Ionix
+
+# Built into grubx64.efi. Under Secure Boot GRUB refuses to load modules from
+# /boot/grub, so anything grub.cfg insmods has to be in here already: the
+# filesystems and volume managers the installers can put /boot on, LUKS (GRUB
+# unlocks an encrypted /boot itself), the theme's graphics and fonts, the
+# server's serial console, and what grub-mkconfig's scripts use. Names that this
+# GRUB build does not have are dropped, not fatal. check_insmods() below warns
+# about any grub.cfg names that are missing.
+GRUB_MODULES=(
+    normal configfile echo test true sleep halt reboot minicmd cat ls help loadenv regexp
+    gettext keystatus probe search search_fs_file search_fs_uuid search_label smbios
+    part_gpt part_msdos fat ext2 btrfs xfs f2fs zstd gzio lvm mdraid09 mdraid1x
+    cryptodisk luks luks2 argon2 pbkdf2 gcry_rijndael gcry_sha1 gcry_sha256 gcry_sha512
+    password_pbkdf2
+    linux chain efifwsetup efibootnext bli tpm  # efibootnext: the Windows entry
+    all_video video font gfxterm gfxterm_background gfxmenu png jpeg
+    serial terminal
+)
+
+ESP=/boot/efi
+NVRAM=true
+MKCONFIG=true
+QUIET=false
+
+if [[ -t 1 ]]; then
+    C_DIM=$'\033[2m'; C_OK=$'\033[38;5;77m'; C_WARN=$'\033[38;5;214m'; C_ERR=$'\033[38;5;203m'; C_OFF=$'\033[0m'
+else
+    C_DIM=; C_OK=; C_WARN=; C_ERR=; C_OFF=
+fi
+
+ok()   { $QUIET || printf '%s✓%s %s\n' "$C_OK" "$C_OFF" "$*"; }
+info() { $QUIET || printf '%s·%s %s\n' "$C_DIM" "$C_OFF" "$*"; }
+warn() { printf '%s!%s %s\n' "$C_WARN" "$C_OFF" "$*" >&2; }
+die()  { printf '%s✗%s %s\n' "$C_ERR" "$C_OFF" "$*" >&2; exit 1; }
+
+# Read ESP from the config file, which holds plain KEY=value lines.
+load_config() {
+    [[ -r "$CONFIG" ]] || return 0
+    local key value
+    while IFS='=' read -r key value; do
+        case "$key" in
+            ESP) ESP="$value" ;;
+        esac
+    done < <(grep -E '^[A-Z_]+=' "$CONFIG")
+}
+
+# The module list, minus the names this GRUB build does not ship.
+available_modules() {
+    local mod
+    for mod in "${GRUB_MODULES[@]}"; do
+        [[ -f "$GRUB_MOD_DIR/$mod.mod" ]] && printf '%s ' "$mod"
+    done
+}
+
+# The SBAT data for GRUB: Arch's sbat.csv with the upstream "grub" generation
+# set to the one this GRUB was built with, plus Ionix's own vendor line, so a
+# revocation could single out our builds.
+#
+# Arch's sbat.csv lags behind: grub 2:2.16-1 ships "grub,4" while the binary
+# itself was built at generation 6 (grub-mkimage says so). shim 16.1's "latest"
+# SBAT policy already revokes grub,4, so a machine on that policy, or on
+# whatever Windows or another distro's shim sets next, would refuse a GRUB
+# labelled with Arch's number. The build-time level is GRUB's own statement of
+# which fixes it carries.
+write_sbat() {
+    local out="$1" version level probe
+    version="$(pacman -Q grub 2>/dev/null | awk '{print $2}')"
+    [[ -r "$GRUB_SBAT" ]] || die "$GRUB_SBAT is missing. Reinstall the grub package."
+    probe="$(mktemp)"
+    # grub-mkimage: warning: Global SBAT level 4 in `...' does not match the build-time Global SBAT level 6.
+    level="$(grub-mkimage -O x86_64-efi -p /boot/grub --sbat "$GRUB_SBAT" -o "$probe" normal 2>&1 \
+        | sed -n 's/.*build-time Global SBAT level \([0-9][0-9]*\).*/\1/p' | sed -n 1p || true)"
+    rm -f "$probe"
+    {
+        if [[ -n "$level" ]]; then
+            sed -E "s/^grub,[0-9]+,/grub,$level,/" "$GRUB_SBAT"
+        else
+            cat "$GRUB_SBAT"
+        fi
+        printf 'grub.ionix,1,Ionix,grub,%s,https://github.com/LucasionGS/ionix-iso\n' "${version:-unknown}"
+    } > "$out"
+}
+
+# sha256 of a file, or nothing if it does not exist.
+file_hash() {
+    [[ -f "$1" ]] && sha256sum "$1" | awk '{print $1}'
+    return 0
+}
+
+# Whether EFI/BOOT/BOOTX64.EFI may be (over)written: it is missing, it is the
+# copy we wrote last time, it is byte-identical to our current loader (an
+# install from before the hash was kept) or to shim, or it carries this
+# machine's signature. Anything else belongs to someone else,
+# on an ESP shared with Windows usually Windows' own boot manager.
+fallback_is_ours() {
+    local current="$1" loader="$2" loader_grub="$3" recorded
+    [[ -f "$current" ]] || return 0
+    recorded="$(cat "$STATE_DIR/fallback.sha256" 2>/dev/null || true)"
+    [[ -n "$recorded" && "$(file_hash "$current")" == "$recorded" ]] && return 0
+    [[ -f "$loader" && "$(file_hash "$current")" == "$(file_hash "$loader")" ]] && return 0
+    # Arch's shim is ours only with our GRUB next to it: another Arch-based
+    # system may use the same shim in front of its own GRUB.
+    if [[ "$(file_hash "$current")" == "$(file_hash "$SHIM_DIR/shimx64.efi")" ]]; then
+        local sibling
+        sibling="$(dirname "$current")/grubx64.efi"
+        [[ ! -f "$sibling" ]] && return 0
+        [[ -f "$loader_grub" && "$(file_hash "$sibling")" == "$(file_hash "$loader_grub")" ]] && return 0
+        current="$sibling"
+    fi
+    # Signed with this machine's key: nobody else has it.
+    signed_by_our_key "$current"
+}
+
+# Whether a file carries a signature from this machine's db key. `sbverify
+# --cert` alone passes any file signed through Microsoft's chain, whatever
+# certificate it is given: Windows' boot manager passed, and the first install
+# beside Windows replaced its EFI/BOOT copy. So our certificate must also be
+# among the file's signers (sbctl's keys are self-signed, and for those sbverify
+# does tell two keys with the same subject apart).
+signed_by_our_key() {
+    local cert="$KEYDIR/db/db.pem" subject list
+    [[ -f "$cert" && -f "$1" ]] && command -v sbverify >/dev/null || return 1
+    subject="$(openssl x509 -in "$cert" -noout -subject -nameopt compat 2>/dev/null)" || return 1
+    list="$(sbverify --list "$1" 2>/dev/null)" || return 1
+    grep -qxF " - subject: ${subject#subject=}" <<< "$list" || return 1
+    sbverify --cert "$cert" "$1" >/dev/null 2>&1
+}
+
+# Whether $ESP is itself the mount point of a FAT filesystem, not a directory
+# on the root filesystem that an unmounted ESP left behind.
+esp_is_mounted() {
+    [[ "$(findmnt -no FSTYPE --mountpoint "$ESP" 2>/dev/null | sed -n 1p)" == vfat ]]
+}
+
+# The disk, partition number and partition GUID the ESP lives on, as
+# "DISK PARTNUM PARTUUID". Fails when any of them cannot be read (an ESP on md
+# RAID or a dm device has no single disk for a boot entry to name).
+esp_disk_and_part() {
+    local source disk part partuuid
+    source="$(findmnt -no SOURCE --mountpoint "$ESP" 2>/dev/null | sed -n 1p)"
+    [[ -b "$source" ]] || return 1
+    disk="$(lsblk -no PKNAME "$source" 2>/dev/null | sed -n 1p)"
+    part="$(lsblk -no PARTN "$source" 2>/dev/null | sed -n 1p)"
+    partuuid="$(lsblk -no PARTUUID "$source" 2>/dev/null | sed -n 1p)"
+    [[ -n "$disk" && -n "$part" && -n "$partuuid" ]] || return 1
+    printf '/dev/%s %s %s\n' "$disk" "$part" "$partuuid"
+}
+
+# Boot#### numbers of the entries called "Ionix" on this ESP's partition.
+# Another Ionix on another disk keeps its own entry.
+#   Boot0003* Ionix	HD(1,GPT,7752d3cb-...,0x800,0x100000)/\EFI\Ionix\shimx64.efi
+ionix_entries() {
+    local partuuid="$1" list
+    list="$(efibootmgr 2>/dev/null || true)"
+    sed -nE "s/^Boot([0-9A-Fa-f]{4})\*? ${BOOTLOADER_ID}\t.*HD\([0-9]+,GPT,([0-9A-Fa-f-]+),.*/\1 \2/p" <<< "$list" \
+        | while read -r num guid; do
+            [[ "${guid,,}" == "${partuuid,,}" ]] && echo "$num"
+        done
+    return 0
+}
+
+# Point one NVRAM entry called "Ionix" at the loader. The new entry is written
+# before the old one is deleted, so a failure never leaves the machine without
+# one, and it takes the old entry's place in BootOrder: a user who put Windows
+# first keeps it first. Only a first entry goes to the front, as installers do.
+update_nvram() {
+    local loader_path="$1" disk part partuuid old new order num
+    if [[ ! -d /sys/firmware/efi/efivars ]]; then
+        info "Not booted with UEFI; skipping the firmware boot entry (EFI/BOOT covers this)."
+        return 0
+    fi
+    if ! read -r disk part partuuid < <(esp_disk_and_part); then
+        warn "Could not tell which disk and partition $ESP is on; the firmware boot entry was left as it was."
+        return 0
+    fi
+    old="$(ionix_entries "$partuuid")"
+    order="$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p')"
+    # efibootmgr warns that the old entry has the same label; it is deleted next.
+    local err
+    if ! err="$(efibootmgr -q --create --disk "$disk" --part "$part" --label "$BOOTLOADER_ID" --loader "$loader_path" 2>&1)"; then
+        warn "Could not write the firmware boot entry; it was left as it was. efibootmgr said: $err"
+        return 0
+    fi
+    for num in $(ionix_entries "$partuuid"); do
+        grep -qixF "$num" <<< "$old" || { new="$num"; break; }
+    done
+    for num in $old; do
+        efibootmgr -q -b "$num" -B || warn "Could not delete the old boot entry Boot$num."
+    done
+    if [[ -n "$old" && -n "$new" && -n "$order" ]]; then
+        # The new number where the first old one was; the other old ones dropped.
+        local first="${old%%$'\n'*}" kept=() entry
+        IFS=, read -ra order <<< "$order"
+        for entry in "${order[@]}"; do
+            if [[ "${entry^^}" == "${first^^}" ]]; then kept+=("$new")
+            elif ! grep -qixF "$entry" <<< "$old" && [[ "${entry^^}" != "${new^^}" ]]; then kept+=("$entry")
+            fi
+        done
+        efibootmgr -q -o "$(IFS=,; echo "${kept[*]}")" || warn "Could not restore the boot order; Ionix is now first."
+    fi
+    ok "Firmware boot entry \"$BOOTLOADER_ID\" → $loader_path"
+}
+
+# Where the fallback loader lives on this ESP. FAT is case-insensitive, but the
+# name on disk may be either case.
+fallback_path() {
+    local found
+    found="$(find "$ESP/EFI" -maxdepth 2 -ipath "$ESP/EFI/boot/bootx64.efi" 2>/dev/null | sed -n 1p || true)"
+    printf '%s\n' "${found:-$ESP/EFI/BOOT/BOOTX64.EFI}"
+}
+
+# Copy the loader chain to EFI/BOOT, if fallback_is_ours said so before
+# grub-install replaced the loader it is compared against.
+update_fallback() {
+    local ours="$1" dir="$ESP/EFI/$BOOTLOADER_ID" target
+    target="$(fallback_path)"
+    if [[ "$ours" != yes ]]; then
+        info "EFI/BOOT/BOOTX64.EFI belongs to another system (Windows?); left alone."
+        return 0
+    fi
+    mkdir -p "$(dirname "$target")"
+    if $USE_SHIM; then
+        install -m644 "$dir/shimx64.efi" "$target"
+        install -m644 "$dir/mmx64.efi" "$(dirname "$target")/mmx64.efi"
+        install -m644 "$dir/grubx64.efi" "$(dirname "$target")/grubx64.efi"
+    else
+        install -m644 "$dir/grubx64.efi" "$target"
+        rm -f "$(dirname "$target")/mmx64.efi" "$(dirname "$target")/grubx64.efi"
+    fi
+    mkdir -p "$STATE_DIR"
+    file_hash "$target" > "$STATE_DIR/fallback.sha256"
+    ok "Fallback loader EFI/BOOT/BOOTX64.EFI updated"
+}
+
+# Every module grub.cfg insmods (with what it depends on) must be built in, or
+# Secure Boot will stop it from loading. Warn about any that are not.
+check_insmods() {
+    local cfg=/boot/grub/grub.cfg moddep="$GRUB_MOD_DIR/moddep.lst"
+    [[ -r "$cfg" && -r "$moddep" ]] || return 0
+    local -A have=()
+    local queue=($(available_modules)) mod dep
+    # Close the built-in set over moddep.lst ("mod: dep dep ...").
+    while ((${#queue[@]})); do
+        mod="${queue[0]}"; queue=("${queue[@]:1}")
+        [[ -n "${have[$mod]:-}" ]] && continue
+        have[$mod]=1
+        for dep in $(sed -n "s/^$mod: *//p" "$moddep"); do
+            [[ -z "${have[$dep]:-}" ]] && queue+=("$dep")
+        done
+    done
+    local missing=()
+    # Names this platform does not have (grub.cfg's load_video falls back to
+    # vbe, vga and ieee1275_fb when all_video is missing) could never load anyway.
+    while read -r mod; do
+        [[ -f "$GRUB_MOD_DIR/$mod.mod" && -z "${have[$mod]:-}" ]] && missing+=("$mod")
+    done < <(grep -oE '^\s*insmod\s+\S+' "$cfg" | awk '{print $2}' | sort -u)
+    if ((${#missing[@]})); then
+        warn "grub.cfg loads modules that are not built into GRUB: ${missing[*]}"
+        warn "With Secure Boot on, GRUB cannot load them. Add them to GRUB_MODULES in $0."
+        return 1
+    fi
+    return 0
+}
+
+usage() {
+    cat <<EOF
+Install Ionix's UEFI GRUB (Secure Boot ready) to the ESP.
+
+Usage: ionix-grub-install [options]
+
+Options:
+  -e, --esp DIR         The mounted ESP. Default: ESP= in $CONFIG, else /boot/efi.
+  -n, --no-nvram        Do not write a firmware boot entry.
+  -c, --no-mkconfig     Do not regenerate /boot/grub/grub.cfg.
+  -q, --quiet           Only print warnings and errors.
+  -h, --help            Show this help.
+  -v, --version         Show the version.
+EOF
+}
+
+main() {
+    load_config
+    while (($#)); do
+        case "$1" in
+            -e|--esp) ESP="${2:?--esp needs a directory}"; shift ;;
+            -n|--no-nvram) NVRAM=false ;;
+            -c|--no-mkconfig) MKCONFIG=false ;;
+            -q|--quiet) QUIET=true ;;
+            -h|--help|help) usage; exit 0 ;;
+            -v|--version|version) echo "ionix-grub-install $VERSION"; exit 0 ;;
+            *) usage >&2; printf '\nUnknown option: %s\n' "$1" >&2; exit 2 ;;
+        esac
+        shift
+    done
+
+    [[ $EUID -eq 0 ]] || die "ionix-grub-install must run as root."
+    esp_is_mounted || die "$ESP is not a mounted FAT filesystem. Mount the EFI system partition there, or pass --esp."
+    if [[ ! -f "$SHIM_DIR/shimx64.efi" ]]; then
+        USE_SHIM=false
+        warn "shim-signed is not installed, so GRUB is started directly: it boots with Secure Boot off only."
+    fi
+
+    local dir="$ESP/EFI/$BOOTLOADER_ID" modules args fallback_ours=no old_loader
+    SBAT_FILE="$(mktemp)"
+    trap 'rm -f "$SBAT_FILE"' EXIT
+    write_sbat "$SBAT_FILE"
+    modules="$(available_modules)"
+
+    args=(--target=x86_64-efi --efi-directory="$ESP" --bootloader-id="$BOOTLOADER_ID"
+          --modules="$modules" --sbat "$SBAT_FILE" --no-nvram --force)
+
+    # Decided before grub-install, which replaces the loader an older Ionix
+    # install's fallback copy is compared against.
+    old_loader="$dir/grubx64.efi"
+    [[ -f "$dir/shimx64.efi" ]] && old_loader="$dir/shimx64.efi"
+    fallback_is_ours "$(fallback_path)" "$old_loader" "$dir/grubx64.efi" && fallback_ours=yes
+
+    info "Installing GRUB to $dir..."
+    if $QUIET; then
+        /usr/bin/grub-install "${args[@]}" >/dev/null 2>&1 || /usr/bin/grub-install "${args[@]}"
+    else
+        /usr/bin/grub-install "${args[@]}"
+    fi
+
+    if $USE_SHIM; then
+        install -m644 "$SHIM_DIR/shimx64.efi" "$dir/shimx64.efi"
+        install -m644 "$SHIM_DIR/mmx64.efi" "$dir/mmx64.efi"
+    else
+        # A shim left from before would make `sign` treat the fallback as shim.
+        rm -f "$dir/shimx64.efi" "$dir/mmx64.efi"
+    fi
+
+    update_fallback "$fallback_ours"
+    if $NVRAM; then
+        if $USE_SHIM; then
+            update_nvram "\\EFI\\$BOOTLOADER_ID\\shimx64.efi"
+        else
+            update_nvram "\\EFI\\$BOOTLOADER_ID\\grubx64.efi"
+        fi
+    fi
+
+    if $MKCONFIG; then
+        info "Generating /boot/grub/grub.cfg..."
+        if $QUIET; then grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1; else grub-mkconfig -o /boot/grub/grub.cfg; fi
+    fi
+    check_insmods || true
+
+    # Keys exist from `ionix-secureboot prepare` on: sign what was just written.
+    if command -v ionix-secureboot >/dev/null && ionix-secureboot has-keys; then
+        ionix-secureboot sign --quiet --esp "$ESP"
+    fi
+    ok "GRUB installed to $dir"
+}
+
+main "$@"

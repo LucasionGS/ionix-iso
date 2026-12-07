@@ -49,7 +49,13 @@ package_ionix-base-git() {
         'oh-my-posh: the themed prompt'
         'btop: themed by the styler'
         'kmscon: the themed console (ionix-console-theme)'
-        'grub: the Ionix boot menu theme'
+        'grub: the Ionix boot menu theme, and ionix-grub-install'
+        'efibootmgr: firmware boot entries (ionix-grub-install, ionix-secureboot)'
+        'sbctl: signing keys and their enrolment (ionix-secureboot)'
+        'sbsigntools: checking signatures (ionix-secureboot status)'
+        'mokutil: MOK enrolment and reading the firmware db (ionix-secureboot)'
+        'shim-signed: starts GRUB under Secure Boot (ionix-grub-install)'
+        'openssl: ionix-secureboot'
     )
     provides=('ionix-base')
     conflicts=('ionix-base')

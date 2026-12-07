@@ -303,3 +303,20 @@ Practical notes:
   screenshots after boot.
 - Put `IONIX_VM_RUNDIR` on real storage. The default `/tmp` is usually tmpfs, and the installed
   qcow2 grows to ~12G — that is 12G of RAM.
+
+### Secure Boot, TPM and Windows guests
+
+Extra `start` flags, all off by default (the defaults above are unchanged):
+
+```
+--secboot               OVMF_CODE.secboot, q35 with SMM, secure pflash
+--vars-template PATH    EFI vars copied to --efivars when it does not exist yet
+--tpm [--tpm-state DIR] swtpm (TPM 2.0, tpm-tis); state in DIR or <rundir>/tpm; stopped on quit/power-off
+--profile windows       SATA/AHCI disk + cdroms, e1000e, xHCI + usb-tablet, plain VGA (no virtio)
+--backing PATH          if --disk does not exist, create it as a qcow2 overlay of PATH
+--cdrom2 ISO            second cdrom;  --results-disk IMG   extra raw disk
+--restrict-net          user networking with restrict=on (no route out)
+```
+
+The prebuilt Windows 11 dual-boot fixture (Secure Boot, TPM, BitLocker) and how to start a
+disposable overlay of it are in `scripts/win11-fixture/README.md`.

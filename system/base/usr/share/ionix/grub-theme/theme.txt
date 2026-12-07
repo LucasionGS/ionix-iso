@@ -29,7 +29,7 @@ title-text:    ""
     top    = 34%
     left   = 36%
     width  = 520
-    height = 38%
+    height = 48%
 
     scrollbar                  = false
 
@@ -46,7 +46,7 @@ title-text:    ""
 }
 
 + label {
-    top   = 76%
+    top   = 84%
     left  = 38%
     width = 440
     align = "center"
